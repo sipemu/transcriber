@@ -854,7 +854,10 @@ impl Transcriber {
                                     }
                                 });
                             }
-                            None => paragraph_text(ui, doc, p, &query),
+                            None => {
+                                let now = playing_at.filter(|_| playing == Some(row));
+                                paragraph_text(ui, doc, p, &query, now);
+                            }
                         }
                     });
                 });
@@ -1123,25 +1126,30 @@ fn timeline(ui: &mut Ui<'_>, doc: &Doc, playing: Option<f32>, scrub: &mut Option
     seek
 }
 
-/// A paragraph's text, words Whisper was unsure of shaded and search hits marked.
-fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str) {
+/// A paragraph's text, words Whisper was unsure of shaded and search hits marked. While the
+/// paragraph plays, `now` marks the word being spoken.
+fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str, now: Option<f32>) {
     let unsure = Color::hex(0xF59E0B).alpha(0.25);
     let found = Color::hex(0xFACC15).alpha(0.55);
+    let spoken = ui.theme().accent.alpha(0.3);
+    let current = now.and_then(|t| doc.spoken_word(paragraph, t));
     let matches = |text: &str| query.chars().count() >= 2 && text.to_lowercase().contains(query);
     ui.rich_text::<()>(|t| {
         let mut first = true;
-        for s in &doc.segments[paragraph.segments.clone()] {
+        for (i, s) in doc.segments[paragraph.segments.clone()].iter().enumerate() {
             let words: Vec<(&str, f32)> = if s.words.is_empty() {
                 vec![(s.text.as_str(), 1.0)]
             } else {
                 s.words.iter().map(|w| (w.text.as_str(), w.probability)).collect()
             };
-            for (word, probability) in words {
+            for (j, (word, probability)) in words.into_iter().enumerate() {
                 if !first && !word.starts_with([',', '.', '?', '!', ':', ';']) {
                     t.text(" ");
                 }
                 first = false;
-                if matches(word) {
+                if current == Some((i, j)) {
+                    t.text(word).bg(spoken);
+                } else if matches(word) {
                     t.text(word).bg(found).font_bold();
                 } else if probability < UNSURE_WORD {
                     t.text(word).bg(unsure);

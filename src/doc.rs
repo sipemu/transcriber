@@ -62,6 +62,17 @@ impl Doc {
         title_of(&self.source)
     }
 
+    /// The word being spoken at `time` in the paragraph, the last one that started, as the
+    /// index of its segment within the paragraph and of the word within the segment.
+    pub fn spoken_word(&self, paragraph: &Paragraph, time: f32) -> Option<(usize, usize)> {
+        let segments = &self.segments[paragraph.segments.clone()];
+        let words = segments
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| s.words.iter().enumerate().map(move |(j, w)| (i, j, w.start)));
+        words.filter(|&(_, _, start)| start <= time).last().map(|(i, j, _)| (i, j))
+    }
+
     /// The paragraph that contains `time`, by index.
     pub fn paragraph_at(paragraphs: &[Paragraph], time: f32) -> Option<usize> {
         paragraphs.iter().rposition(|p| p.start <= time)
@@ -348,6 +359,22 @@ mod tests {
             finished: true,
             ..Doc::default()
         }
+    }
+
+    #[test]
+    fn finds_the_word_being_spoken() {
+        let word = |start: f32, text: &str| crate::transcribe::Word {
+            start,
+            end: start + 0.3,
+            text: text.into(),
+            probability: 1.0,
+        };
+        let mut d = doc();
+        d.segments[0].words = vec![word(0.0, "Hallo")];
+        d.segments[1].words = vec![word(2.0, "zusammen.")];
+        let p = &d.paragraphs()[0];
+        assert_eq!(d.spoken_word(p, 0.5), Some((0, 0)));
+        assert_eq!(d.spoken_word(p, 2.4), Some((1, 0)));
     }
 
     #[test]
