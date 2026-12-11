@@ -1,0 +1,21 @@
+[package]
+name = "transcriber"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+cpal = "0.18.2"
+cpui = "0.2.1"
+dirs = "7.0.0"
+hound = "3.5.1"
+sherpa-rs = { version = "0.6.8", default-features = false, features = ["download-binaries", "sys"] }
+ureq = "2"
+whisper-rs = "0.16.0"
+
+[features]
+# Runs Whisper on the graphics card through Vulkan; needs the Vulkan headers to build
+# (Arch: `pacman -S vulkan-headers`).
+default = ["gpu"]
+gpu = ["whisper-rs/vulkan"]

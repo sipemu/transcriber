@@ -1,0 +1,181 @@
+//! One transcription job: decode the file, recognize speech and find the speakers in parallel,
+//! then give each segment its speaker.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::Result;
+
+use crate::{diarize, speakers, voices};
+use crate::transcribe::{Callbacks, Engine, Model, Segment, load_audio};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Speakers {
+    Off,
+    Auto,
+    Count(u32),
+}
+
+pub struct Settings {
+    pub model: Model,
+    /// ISO code such as "de", or `None` to detect the language.
+    pub language: Option<&'static str>,
+    pub speakers: Speakers,
+}
+
+pub enum Update {
+    Stage(&'static str),
+    /// Duration of the decoded audio in seconds.
+    Duration(f32),
+    Recognition(f32),
+    Diarization(f32),
+    /// Progress of the voice comparison per sentence.
+    Matching(f32),
+    Segment(Segment),
+}
+
+pub struct Transcript {
+    pub segments: Vec<Segment>,
+    /// The voice embedding of each segment, kept for merging speakers later.
+    pub embeddings: Vec<Option<Vec<f32>>>,
+    pub speakers: usize,
+    /// For each speaker, the learned voice it was recognized as and the similarity.
+    pub recognized: Vec<Option<(String, f32)>>,
+    /// Why speakers could not be told apart, if they were to be.
+    pub speaker_error: Option<String>,
+}
+
+pub fn run(
+    file: &Path,
+    settings: Settings,
+    engine: &Engine,
+    cancel: &Arc<AtomicBool>,
+    send: impl Fn(Update) + Clone + Send + 'static,
+) -> Result<Transcript> {
+    send(Update::Stage("Audio wird gelesen…"));
+    let audio = Arc::new(load_audio(file)?);
+    if audio.is_empty() {
+        anyhow::bail!("Die Datei enthält kein Audio");
+    }
+    send(Update::Duration(audio.len() as f32 / 16_000.0));
+
+    if settings.speakers != Speakers::Off {
+        diarize::ensure_models(|_| {})?;
+    }
+    let diarization = match settings.speakers {
+        Speakers::Off => None,
+        mode => {
+            let audio = audio.clone();
+            let send = send.clone();
+            Some(std::thread::spawn(move || {
+                let count = match mode {
+                    Speakers::Count(n) => Some(n),
+                    _ => None,
+                };
+                diarize::diarize(&audio, count, |f| send(Update::Diarization(f)))
+            }))
+        }
+    };
+
+    let callbacks = Callbacks {
+        loading_model: Box::new({
+            let send = send.clone();
+            move || send(Update::Stage("Modell wird geladen…"))
+        }),
+        progress: Box::new({
+            let send = send.clone();
+            move |p| {
+                send(Update::Stage("Transkription läuft…"));
+                send(Update::Recognition(p as f32 / 100.0));
+            }
+        }),
+        segment: Box::new({
+            let send = send.clone();
+            move |s| send(Update::Segment(s))
+        }),
+    };
+    let mut segments =
+        engine.transcribe(&audio, settings.model, settings.language, cancel, callbacks)?;
+
+    let mut speakers = 0;
+    let mut speaker_error = None;
+    let mut embeddings = Vec::new();
+    let mut recognized = Vec::new();
+    if let Some(handle) = diarization {
+        // Compare the voices of the sentences while the speaker clustering still runs.
+        send(Update::Stage("Stimmen werden verglichen…"));
+        let matching = {
+            let send = send.clone();
+            speakers::embed_segments(&audio, &segments, &diarize::embedding_model(), move |f| {
+                send(Update::Matching(f))
+            })
+        };
+        send(Update::Stage("Sprecher werden zugeordnet…"));
+        match (handle.join(), matching) {
+            (Ok(Ok(turns)), Ok(e)) => {
+                let pieces = diarize::split_at_turns(std::mem::take(&mut segments), &turns);
+                // Pieces cut out of a segment need embeddings of their own.
+                let new: Vec<Segment> =
+                    pieces.iter().filter(|(_, from)| from.is_none()).map(|(s, _)| s.clone()).collect();
+                let mut new_embeddings =
+                    speakers::embed_segments(&audio, &new, &diarize::embedding_model(), |_| {})?
+                        .into_iter();
+                for (segment, from) in pieces {
+                    embeddings.push(match from {
+                        Some(i) => e[i].clone(),
+                        None => new_embeddings.next().flatten(),
+                    });
+                    segments.push(segment);
+                }
+                let raw: Vec<Option<usize>> = segments.iter().map(|s| s.speaker).collect();
+                let fixed = matches!(settings.speakers, Speakers::Count(_));
+                speakers = speakers::refine(&mut segments, &embeddings, fixed);
+                diarize::mark_overlaps(&mut segments, &raw, &turns);
+                let known = voices::load();
+                let centroids = speakers::centroids(&segments, &embeddings, speakers);
+                recognized = voices::recognize(&centroids, &known)
+                    .into_iter()
+                    .map(|r| r.map(|(v, sim)| (known[v].name.clone(), sim)))
+                    .collect();
+            }
+            (Ok(Err(e)), _) | (_, Err(e)) => speaker_error = Some(format!("{e:#}")),
+            (Err(_), _) => speaker_error = Some("Sprechererkennung ist abgestürzt".into()),
+        }
+    }
+    Ok(Transcript { segments, embeddings, speakers, recognized, speaker_error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcribe::MODELS;
+
+    /// Transcribes `TRANSCRIBER_SAMPLE` with the tiny model and prints the speakers; run with
+    /// `--ignored`. `TRANSCRIBER_SPEAKERS` fixes their number.
+    #[test]
+    #[ignore]
+    fn transcribes_with_speakers() {
+        let sample = std::env::var("TRANSCRIBER_SAMPLE").expect("TRANSCRIBER_SAMPLE");
+        let speakers = match std::env::var("TRANSCRIBER_SPEAKERS") {
+            Ok(n) if n == "0" => Speakers::Off,
+            Ok(n) => Speakers::Count(n.parse().unwrap()),
+            Err(_) => Speakers::Auto,
+        };
+        let model = *MODELS.iter().find(|m| m.name == "tiny").unwrap();
+        if !model.is_downloaded() {
+            model.download(|_| {}).unwrap();
+        }
+        let settings = Settings { model, language: None, speakers };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let t = run(Path::new(&sample), settings, &Engine::default(), &cancel, |_| {}).unwrap();
+        for s in &t.segments {
+            println!("{:6.1} {:6.1} {:?} {}", s.start, s.end, s.speaker, s.text);
+        }
+        println!("{} speakers, {:?}, error {:?}", t.speakers, started.elapsed(), t.speaker_error);
+        assert!(!t.segments.is_empty());
+        assert!(t.speaker_error.is_none());
+        assert!(speakers == Speakers::Off || t.speakers >= 2);
+    }
+}

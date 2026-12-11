@@ -1,0 +1,401 @@
+//! Speaker assignment per sentence: an embedding for every recognized segment, compared with
+//! the speakers' mean embeddings, gives each segment a probability per speaker.
+//!
+//! The clustering of sherpa-onnx splits real recordings into far too many speakers (19 for a
+//! meeting of five), so small and similar clusters are merged before the segments are assigned.
+
+use std::ffi::CString;
+
+use anyhow::{Context, Result, bail};
+use sherpa_rs::sherpa_rs_sys as sys;
+
+use crate::transcribe::Segment;
+
+/// Segments shorter than this carry too little voice for a reliable embedding.
+const MIN_EMBEDDING_SECONDS: f32 = 1.0;
+/// Clusters whose mean embeddings are at least this similar (cosine) are one speaker. On a
+/// 54-minute meeting of five people, sherpa split into 60 clusters; every value from 0.65 to 0.8
+/// left the right five, 0.6 left three.
+pub const MERGE_SIMILARITY: f32 = 0.72;
+/// A cluster with less speech than this share of the total is folded into the others. Two of the
+/// five people above spoke two minutes each (4 %); 3 % already dropped them.
+const MIN_SPEAKER_SHARE: f32 = 0.01;
+/// Softmax temperature turning cosine similarities into probabilities.
+const TEMPERATURE: f32 = 0.05;
+/// Assignments less probable than this are marked as uncertain.
+pub const UNCERTAIN_BELOW: f32 = 0.8;
+
+/// Computes one normalized embedding per segment, `None` for segments that are too short.
+pub fn embed_segments(
+    audio: &[f32],
+    segments: &[Segment],
+    model: &std::path::Path,
+    mut progress: impl FnMut(f32),
+) -> Result<Vec<Option<Vec<f32>>>> {
+    let model = CString::new(model.to_str().context("Pfad ist kein UTF-8")?)?;
+    let provider = CString::new("cpu").unwrap();
+    let config = sys::SherpaOnnxSpeakerEmbeddingExtractorConfig {
+        model: model.as_ptr(),
+        num_threads: 4,
+        debug: 0,
+        provider: provider.as_ptr(),
+    };
+    let mut embeddings = Vec::with_capacity(segments.len());
+    // SAFETY: every stream and embedding is freed right after use, the extractor at the end.
+    unsafe {
+        let extractor = sys::SherpaOnnxCreateSpeakerEmbeddingExtractor(&config);
+        if extractor.is_null() {
+            bail!("Sprechermerkmale: Modell konnte nicht geladen werden");
+        }
+        let dim = sys::SherpaOnnxSpeakerEmbeddingExtractorDim(extractor) as usize;
+        for (i, s) in segments.iter().enumerate() {
+            let from = ((s.start * 16_000.0) as usize).min(audio.len());
+            let to = ((s.end * 16_000.0) as usize).min(audio.len());
+            if s.end - s.start < MIN_EMBEDDING_SECONDS || to <= from {
+                embeddings.push(None);
+                continue;
+            }
+            let stream = sys::SherpaOnnxSpeakerEmbeddingExtractorCreateStream(extractor);
+            sys::SherpaOnnxOnlineStreamAcceptWaveform(
+                stream,
+                16_000,
+                audio[from..to].as_ptr(),
+                (to - from) as i32,
+            );
+            sys::SherpaOnnxOnlineStreamInputFinished(stream);
+            let mut embedding = None;
+            if sys::SherpaOnnxSpeakerEmbeddingExtractorIsReady(extractor, stream) != 0 {
+                let v = sys::SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding(extractor, stream);
+                if !v.is_null() {
+                    embedding = Some(normalized(std::slice::from_raw_parts(v, dim).to_vec()));
+                    sys::SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding(v);
+                }
+            }
+            sys::SherpaOnnxDestroyOnlineStream(stream);
+            embeddings.push(embedding);
+            if i % 10 == 0 {
+                progress(i as f32 / segments.len() as f32);
+            }
+        }
+        sys::SherpaOnnxDestroySpeakerEmbeddingExtractor(extractor);
+    }
+    progress(1.0);
+    Ok(embeddings)
+}
+
+fn normalized(mut v: Vec<f32>) -> Vec<f32> {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
+    v.iter_mut().for_each(|x| *x /= norm);
+    v
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Mean embedding per speaker, weighted by segment length; `None` for a speaker without any.
+pub fn centroids(
+    segments: &[Segment],
+    embeddings: &[Option<Vec<f32>>],
+    speakers: usize,
+) -> Vec<Option<Vec<f32>>> {
+    let mut sums: Vec<Option<Vec<f32>>> = vec![None; speakers];
+    for (s, e) in segments.iter().zip(embeddings) {
+        let (Some(sp), Some(e)) = (s.speaker, e) else { continue };
+        let Some(sum) = sums.get_mut(sp) else { continue };
+        let sum = sum.get_or_insert_with(|| vec![0.0; e.len()]);
+        let weight = s.end - s.start;
+        sum.iter_mut().zip(e).for_each(|(a, b)| *a += b * weight);
+    }
+    sums.into_iter().map(|s| s.map(normalized)).collect()
+}
+
+/// Similarity of `embedding` to each speaker; speakers without a centroid score -1.
+fn similarities(embedding: &[f32], centroids: &[Option<Vec<f32>>]) -> Vec<f32> {
+    centroids.iter().map(|c| c.as_deref().map_or(-1.0, |c| dot(embedding, c))).collect()
+}
+
+fn softmax(similarities: &[f32]) -> Vec<f32> {
+    let max = similarities.iter().copied().fold(f32::MIN, f32::max);
+    let exp: Vec<f32> = similarities.iter().map(|s| ((s - max) / TEMPERATURE).exp()).collect();
+    let sum: f32 = exp.iter().sum();
+    exp.iter().map(|e| e / sum).collect()
+}
+
+/// Folds clusters with little speech into the others and merges similar ones, then gives each
+/// segment the most similar speaker and its probabilities. With `fixed`, the number of speakers
+/// was chosen by the user and is kept. Returns the number of speakers.
+pub fn refine(segments: &mut [Segment], embeddings: &[Option<Vec<f32>>], fixed: bool) -> usize {
+    refine_with(segments, embeddings, fixed, MERGE_SIMILARITY, MIN_SPEAKER_SHARE)
+}
+
+fn refine_with(
+    segments: &mut [Segment],
+    embeddings: &[Option<Vec<f32>>],
+    fixed: bool,
+    merge_similarity: f32,
+    min_share: f32,
+) -> usize {
+    let mut speakers = segments.iter().filter_map(|s| s.speaker).max().map_or(0, |m| m + 1);
+    if speakers == 0 {
+        return 0;
+    }
+    if !fixed {
+        // Small clusters first: their mean embedding is the least reliable.
+        let total: f32 = segments.iter().map(|s| s.end - s.start).sum();
+        let mut speech = vec![0.0f32; speakers];
+        for s in segments.iter() {
+            if let Some(sp) = s.speaker {
+                speech[sp] += s.end - s.start;
+            }
+        }
+        let keep: Vec<bool> = speech.iter().map(|&t| t >= total * min_share).collect();
+        if keep.iter().any(|&k| k) {
+            for s in segments.iter_mut() {
+                if s.speaker.is_some_and(|sp| !keep[sp]) {
+                    s.speaker = None;
+                }
+            }
+        }
+        // Then merge the most similar pair until no pair is similar enough.
+        loop {
+            let c = centroids(segments, embeddings, speakers);
+            let mut best: Option<(usize, usize, f32)> = None;
+            for a in 0..speakers {
+                for b in a + 1..speakers {
+                    if let (Some(ca), Some(cb)) = (&c[a], &c[b]) {
+                        let sim = dot(ca, cb);
+                        if sim >= merge_similarity && best.is_none_or(|(_, _, s)| sim > s) {
+                            best = Some((a, b, sim));
+                        }
+                    }
+                }
+            }
+            let Some((a, b, _)) = best else { break };
+            for s in segments.iter_mut() {
+                if s.speaker == Some(b) {
+                    s.speaker = Some(a);
+                }
+            }
+        }
+    }
+    assign(segments, embeddings, speakers);
+    speakers = renumber(segments);
+    score(segments, embeddings, speakers);
+    speakers
+}
+
+/// Gives each segment with an embedding its most similar speaker; the others take the speaker
+/// of the nearest segment that has one.
+fn assign(segments: &mut [Segment], embeddings: &[Option<Vec<f32>>], speakers: usize) {
+    let c = centroids(segments, embeddings, speakers);
+    for (s, e) in segments.iter_mut().zip(embeddings) {
+        if let Some(e) = e {
+            let sims = similarities(e, &c);
+            s.speaker = sims.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
+        }
+    }
+    let known: Vec<(usize, usize)> =
+        segments.iter().enumerate().filter_map(|(i, s)| s.speaker.map(|sp| (i, sp))).collect();
+    for i in 0..segments.len() {
+        if segments[i].speaker.is_none() {
+            segments[i].speaker = known.iter().min_by_key(|(j, _)| j.abs_diff(i)).map(|(_, sp)| *sp);
+        }
+    }
+}
+
+/// Numbers the speakers from 0 in the order they first speak, dropping unused numbers.
+/// Returns how many there are.
+pub fn renumber(segments: &mut [Segment]) -> usize {
+    let mut order: Vec<usize> = Vec::new();
+    for s in segments.iter_mut() {
+        if let Some(sp) = s.speaker {
+            let index = order.iter().position(|&o| o == sp).unwrap_or_else(|| {
+                order.push(sp);
+                order.len() - 1
+            });
+            s.speaker = Some(index);
+        }
+    }
+    order.len()
+}
+
+/// Stores each segment's probability per speaker; segments without an embedding get none.
+pub fn score(segments: &mut [Segment], embeddings: &[Option<Vec<f32>>], speakers: usize) {
+    let c = centroids(segments, embeddings, speakers);
+    for (s, e) in segments.iter_mut().zip(embeddings) {
+        s.probabilities = match e {
+            Some(e) if speakers > 1 => softmax(&similarities(e, &c)),
+            _ => Vec::new(),
+        };
+    }
+}
+
+/// Moves every segment of `from` to `into`; the speakers after `from` move down by one, so a
+/// list of names stays in step by removing the name at `from`. Returns the number of speakers.
+pub fn merge(
+    segments: &mut [Segment],
+    embeddings: &[Option<Vec<f32>>],
+    from: usize,
+    into: usize,
+    speakers: usize,
+) -> usize {
+    let moved = |sp: usize| {
+        let sp = if sp == from { into } else { sp };
+        if sp > from { sp - 1 } else { sp }
+    };
+    for s in segments.iter_mut() {
+        s.speaker = s.speaker.map(moved);
+        s.overlap = s.overlap.map(moved).filter(|&o| Some(o) != s.speaker);
+    }
+    let speakers = speakers - 1;
+    score(segments, embeddings, speakers);
+    speakers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// Runs the whole speaker search on `TRANSCRIBER_SAMPLE` once, caches the result in
+    /// `TRANSCRIBER_CACHE` and prints how many speakers each setting leaves; run with
+    /// `--ignored`.
+    #[test]
+    #[ignore]
+    fn tune_on_recording() {
+        let cache = std::env::var("TRANSCRIBER_CACHE").unwrap();
+        if !std::path::Path::new(&cache).exists() {
+            let sample = std::env::var("TRANSCRIBER_SAMPLE").unwrap();
+            let audio = crate::transcribe::load_audio(std::path::Path::new(&sample)).unwrap();
+            let model = crate::transcribe::MODELS[0];
+            let callbacks = crate::transcribe::Callbacks {
+                loading_model: Box::new(|| {}),
+                progress: Box::new(|_| {}),
+                segment: Box::new(|_| {}),
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let engine = crate::transcribe::Engine::default();
+            let mut segments = engine.transcribe(&audio, model, Some("de"), &cancel, callbacks).unwrap();
+            crate::diarize::ensure_models(|_| {}).unwrap();
+            let turns = crate::diarize::diarize(&audio, None, |_| {}).unwrap();
+            for s in &mut segments {
+                s.speaker = crate::diarize::speaker_at(&turns, s.start, s.end);
+            }
+            let embeddings =
+                embed_segments(&audio, &segments, &crate::diarize::embedding_model(), |_| {}).unwrap();
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&cache).unwrap());
+            for (s, e) in segments.iter().zip(&embeddings) {
+                let e = e.as_ref().map(|e| e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+                writeln!(out, "{} {} {} {}", s.start, s.end, s.speaker.map_or(-1, |x| x as i64), e.unwrap_or_default()).unwrap();
+            }
+        }
+        let mut segments = Vec::new();
+        let mut embeddings = Vec::new();
+        for line in std::fs::read_to_string(&cache).unwrap().lines() {
+            let f: Vec<&str> = line.splitn(4, ' ').collect();
+            let speaker: i64 = f[2].parse().unwrap();
+            segments.push(Segment {
+                start: f[0].parse().unwrap(),
+                end: f[1].parse().unwrap(),
+                speaker: (speaker >= 0).then_some(speaker as usize),
+                ..Segment::default()
+            });
+            embeddings.push((!f[3].is_empty()).then(|| f[3].split(',').map(|x| x.parse().unwrap()).collect::<Vec<f32>>()));
+        }
+        let raw = segments.iter().filter_map(|s| s.speaker).max().map_or(0, |m| m + 1);
+        if std::env::var("VOICES").is_ok() {
+            // Simulated learning: the first 30 s of each speaker against the rest.
+            let mut s = segments.clone();
+            let n = refine(&mut s, &embeddings, false);
+            let mut learn = s.clone();
+            let mut rest = s.clone();
+            let mut taken = vec![0.0f32; n];
+            for (i, x) in s.iter().enumerate() {
+                let sp = x.speaker.unwrap();
+                if embeddings[i].is_some() && taken[sp] < 30.0 {
+                    taken[sp] += x.end - x.start;
+                    rest[i].speaker = None;
+                } else {
+                    learn[i].speaker = None;
+                }
+            }
+            let a = centroids(&learn, &embeddings, n);
+            let b = centroids(&rest, &embeddings, n);
+            for i in 0..n {
+                let row: Vec<String> = (0..n)
+                    .map(|j| format!("{:5.2}", dot(a[i].as_ref().unwrap(), b[j].as_ref().unwrap())))
+                    .collect();
+                println!("learned {i} vs rest: {}", row.join(" "));
+            }
+            return;
+        }
+        println!("{} segments, sherpa found {raw} speakers", segments.len());
+        for share in [0.01, 0.02, 0.03] {
+            for merge in [0.65, 0.68, 0.7, 0.72, 0.75, 0.8] {
+                let mut s = segments.clone();
+                let n = refine_with(&mut s, &embeddings, false, merge, share);
+                let mut time = vec![0.0f32; n];
+                let mut uncertain = 0.0;
+                let mut total = 0.0;
+                for x in &s {
+                    time[x.speaker.unwrap()] += x.end - x.start;
+                    total += x.end - x.start;
+                    if x.probabilities.get(x.speaker.unwrap()).is_some_and(|&p| p < UNCERTAIN_BELOW) {
+                        uncertain += x.end - x.start;
+                    }
+                }
+                let minutes: Vec<String> = time.iter().map(|t| format!("{:.1}", t / 60.0)).collect();
+                println!(
+                    "share {share:.2} merge {merge:.2}: {n} speakers, minutes [{}], uncertain {:.0} %",
+                    minutes.join(" "),
+                    uncertain / total * 100.0
+                );
+            }
+        }
+    }
+
+    fn segment(start: f32, speaker: usize) -> Segment {
+        Segment { start, end: start + 2.0, speaker: Some(speaker), ..Segment::default() }
+    }
+
+    #[test]
+    fn merges_similar_clusters_and_scores_segments() {
+        // Speakers 0 and 2 have nearly the same voice; 1 is different.
+        let mut segments = vec![segment(0.0, 0), segment(2.0, 1), segment(4.0, 2), segment(6.0, 1)];
+        let embeddings = vec![
+            Some(normalized(vec![1.0, 0.0, 0.1])),
+            Some(normalized(vec![0.0, 1.0, 0.0])),
+            Some(normalized(vec![1.0, 0.0, 0.0])),
+            Some(normalized(vec![0.1, 1.0, 0.0])),
+        ];
+        let speakers = refine(&mut segments, &embeddings, false);
+        assert_eq!(speakers, 2);
+        let labels: Vec<_> = segments.iter().map(|s| s.speaker.unwrap()).collect();
+        assert_eq!(labels, [0, 1, 0, 1]);
+        for s in &segments {
+            let p = s.probabilities[s.speaker.unwrap()];
+            assert!(p > 0.99, "{p}");
+        }
+    }
+
+    #[test]
+    fn fixed_count_keeps_the_speakers() {
+        let mut segments = vec![segment(0.0, 0), segment(2.0, 1)];
+        let embeddings = vec![Some(vec![1.0, 0.0]), Some(normalized(vec![0.9, 0.1]))];
+        assert_eq!(refine(&mut segments, &embeddings, true), 2);
+    }
+
+    #[test]
+    fn merge_renumbers_and_rescores() {
+        let mut segments = vec![segment(0.0, 0), segment(2.0, 1), segment(4.0, 2)];
+        let embeddings =
+            vec![Some(vec![1.0, 0.0]), Some(vec![0.0, 1.0]), Some(normalized(vec![1.0, 0.2]))];
+        assert_eq!(merge(&mut segments, &embeddings, 1, 2, 3), 2);
+        let labels: Vec<_> = segments.iter().map(|s| s.speaker.unwrap()).collect();
+        assert_eq!(labels, [0, 1, 1]);
+        assert_eq!(segments[2].probabilities.len(), 2);
+    }
+}
