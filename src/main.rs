@@ -25,7 +25,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use cpui::{App, Appearance, Color, FileDialog, FontWeight, IconName, Options, Rect, Shortcut, Ui, Waker};
+use cpui::{App, Appearance, Color, FileDialog, FontWeight, IconName, Key, Options, Rect, Shortcut, Ui, Waker};
 
 use doc::{Doc, Paragraph};
 use player::Player;
@@ -78,13 +78,20 @@ enum Ai {
 
 /// The summary with clickable times. Returns where to play from if a time was clicked, and
 /// whether the panel was closed.
-fn summary_panel(ui: &mut Ui<'_>, summary: &str) -> (Option<f32>, bool) {
+fn summary_panel(ui: &mut Ui<'_>, summary: &str, open: &mut bool) -> (Option<f32>, bool) {
     let mut jump = None;
     let mut closed = false;
     ui.column().w_fill().px(20).pb(14).children(|ui| {
         ui.column().w_fill().max_w(TEXT_WIDTH + 88.0).p(14).gap(6).rounded_md().bg_muted().children(|ui| {
-            ui.row().w_fill().items_center().children(|ui| {
-                ui.text("Protokoll").font_weight(FontWeight::SEMIBOLD);
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let (label, icon) = if *open { ("Protokoll", IconName::ChevronDown) } else { ("Protokoll", IconName::ChevronRight) };
+                if ui.button(label).icon(icon).ghost().small().tooltip("Ein- oder ausklappen").clicked() {
+                    *open = !*open;
+                }
+                if !*open {
+                    let first = summary.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
+                    ui.text(first).muted().text_sm().truncate().w_fill();
+                }
                 ui.spacer();
                 closed = ui
                     .button("")
@@ -94,7 +101,8 @@ fn summary_panel(ui: &mut Ui<'_>, summary: &str) -> (Option<f32>, bool) {
                     .tooltip("Zusammenfassung entfernen")
                     .clicked();
             });
-            for (i, line) in summary.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+            let lines: Vec<&str> = if *open { summary.lines().map(str::trim).filter(|l| !l.is_empty()).collect() } else { Vec::new() };
+            for (i, line) in lines.into_iter().enumerate() {
                 ui.key(i, |ui| {
                     if let Some(heading) = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")) {
                         ui.row().pt(6).children(|ui| {
@@ -296,6 +304,10 @@ struct Transcriber {
     scroll_to: Option<usize>,
     /// Where the timeline is being dragged to, in seconds.
     scrub: Option<f32>,
+    /// Where playback was paused, in seconds.
+    paused_at: Option<f32>,
+    /// Whether the summary shows in full.
+    summary_open: bool,
     /// Ends the live transcription of the recording.
     live_stop: Option<Arc<AtomicBool>>,
     /// Files waiting to be transcribed after the current one.
@@ -353,6 +365,8 @@ impl Default for Transcriber {
             focus_search: false,
             scroll_to: None,
             scrub: None,
+            paused_at: None,
+            summary_open: true,
             live_stop: None,
             queue: VecDeque::new(),
             llm: saved_llm,
@@ -515,6 +529,7 @@ impl Transcriber {
                 }
                 Event::Summary(id, result) => {
                     self.ai_status = None;
+                    self.summary_open = true;
                     match result {
                         Ok(summary) => match self.doc.as_mut().filter(|d| d.id == id) {
                             Some(doc) => {
@@ -766,24 +781,72 @@ impl Transcriber {
                 (*m, format!("{}{mark}", m.name))
             })
             .collect();
-        ui.row().w_fill().gap(16).items_end().children(|ui| {
-            ui.title("Transcriber");
+        let busy = self.busy.is_some();
+        let recording = self.recording.is_some();
+        let mut record = false;
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if !recording {
+                record = ui
+                    .button("Aufnehmen")
+                    .icon(IconName::Mic)
+                    .primary()
+                    .disabled(busy)
+                    .tooltip("Aufnahme starten (Strg+R)")
+                    .clicked();
+            }
+            let open = ui
+                .button("Öffnen…")
+                .icon(IconName::FileAudio)
+                .outline()
+                .disabled(recording)
+                .tooltip("Audio- oder Videodateien transkribieren, auch mehrere (Strg+O)");
+            if open.clicked() {
+                ui.show_file_dialog("open", FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS));
+            }
+            let list = self.vocabularies.get(self.vocabulary_list).map_or(String::new(), |v| v.name.clone());
+            let terms = ui
+                .button(format_args!("Fachbegriffe: {list}"))
+                .icon(IconName::Text)
+                .ghost()
+                .tooltip("Namen und Begriffe, die Whisper richtig schreiben soll")
+                .response();
+            ui.popover(&terms).children(|ui| {
+                ui.column().w(560).gap(10).children(|ui| {
+                    ui.text("Fachbegriffe").font_weight(FontWeight::SEMIBOLD);
+                    ui.text("Whisper schreibt diese Namen und Begriffe dann eher richtig. Eine Liste je Kunde oder Gesprächsart.")
+                        .muted()
+                        .text_sm();
+                    self.vocabulary(ui, busy);
+                });
+            });
+            if ui.button(format_args!("Stimmen ({})", self.voices.len())).icon(IconName::Users).ghost().clicked() {
+                ui.open_dialog("voices");
+            }
             ui.spacer();
-            ui.column().gap(4).children(|ui| {
-                ui.text("Sprache").muted().text_sm();
-                ui.select(&mut self.language, &LANGUAGES).w(150).disabled(self.busy.is_some());
-            });
-            ui.column().gap(4).children(|ui| {
-                ui.text("Sprecher").muted().text_sm();
-                ui.select(&mut self.speakers, &SPEAKER_MODES)
-                    .w(150)
-                    .disabled(self.busy.is_some())
-                    .tooltip("Personenzahl vorgeben, wenn bekannt: das trennt deutlich besser");
-            });
+            ui.select(&mut self.language, &LANGUAGES).w(140).disabled(busy).tooltip("Sprache des Gesprächs");
+            ui.select(&mut self.speakers, &SPEAKER_MODES)
+                .w(150)
+                .disabled(busy)
+                .tooltip("Personenzahl vorgeben, wenn bekannt: das trennt deutlich besser");
             if ui.button("").icon(IconName::Settings).outline().tooltip("Einstellungen").clicked() {
                 ui.open_dialog("settings");
             }
         });
+        let shortcut_record = ui.shortcut_pressed(Shortcut::command('r'));
+        if ui.shortcut_pressed(Shortcut::command('o')) && !recording {
+            ui.show_file_dialog("open", FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS));
+        }
+        if (record || shortcut_record) && !recording && !busy {
+            self.start_recording(ui);
+        } else if shortcut_record && recording {
+            self.stop_recording();
+        }
+        if ui.files_hovering() {
+            ui.row().w_fill().p(16).gap(10).items_center().justify_center().rounded_md().bg_muted().children(|ui| {
+                ui.icon(IconName::Upload);
+                ui.text("Loslassen, um die Dateien zu transkribieren").font_weight(FontWeight::MEDIUM);
+            });
+        }
         let mut appearance_changed = false;
         let mut gpu_download = false;
         ui.dialog("settings").title("Einstellungen").children(|ui| {
@@ -894,47 +957,10 @@ impl Transcriber {
             }
             ui.request_repaint_after(Duration::from_millis(60));
         }
-        let busy = self.busy.is_some();
         if self.recording.is_some() {
             self.recording_view(ui);
             return;
         }
-        ui.card().w_fill().p(16).gap(12).children(|ui| {
-            ui.row().w_fill().gap(16).items_center().children(|ui| {
-                match &self.recording {
-                    Some(_) => {}
-                    None => {
-                        let start = ui
-                            .button("Aufnahme starten")
-                            .icon(IconName::Mic)
-                            .primary()
-                            .large()
-                            .disabled(self.busy.is_some());
-                        if start.clicked() {
-                            self.start_recording(ui);
-                        }
-                        ui.text("oder eine Audiodatei ins Fenster ziehen").muted();
-                    }
-                }
-                ui.spacer();
-                let label = format!("Stimmen ({})", self.voices.len());
-                if ui.button(label).icon(IconName::Users).ghost().large().clicked() {
-                    ui.open_dialog("voices");
-                }
-                let open = ui
-                    .button("Datei öffnen…")
-                    .icon(IconName::FileAudio)
-                    .outline()
-                    .large()
-                    .disabled(self.recording.is_some())
-                    .tooltip("Mehrere Dateien werden nacheinander transkribiert");
-                if open.clicked() {
-                    let dialog = FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS);
-                    ui.show_file_dialog("open", dialog);
-                }
-            });
-            self.vocabulary(ui, busy);
-        });
         if let Some(paths) = ui.file_dialog_result("open").map(<[PathBuf]>::to_vec) {
             self.enqueue(ui, paths);
         }
@@ -1000,11 +1026,28 @@ impl Transcriber {
 
     fn transcript(&mut self, ui: &mut Ui<'_>) {
         if self.doc.is_none() {
+            let (mut record, mut open) = (false, false);
+            let blocked = self.busy.is_some() || self.recording.is_some();
             ui.column().fill().items_center().justify_center().children(|ui| {
                 ui.empty("Kein Transkript geöffnet")
                     .icon(IconName::Mic)
-                    .description("Starte eine Aufnahme, öffne eine Audiodatei oder wähle links eines aus dem Verlauf.");
+                    .description("Nimm ein Gespräch auf oder öffne Audio- und Videodateien. Fertige Transkripte stehen links im Verlauf.")
+                    .children(|ui| {
+                        ui.column().items_center().gap(12).children(|ui| {
+                            ui.row().gap(10).children(|ui| {
+                                record = ui.button("Aufnahme starten").icon(IconName::Mic).primary().large().disabled(blocked).clicked();
+                                open = ui.button("Dateien öffnen…").icon(IconName::FileAudio).outline().large().clicked();
+                            });
+                            ui.text("oder Dateien ins Fenster ziehen · Strg+R nimmt auf · Strg+O öffnet").muted().text_sm();
+                        });
+                    });
             });
+            if record && !blocked {
+                self.start_recording(ui);
+            }
+            if open {
+                ui.show_file_dialog("open", FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS));
+            }
             return;
         }
         if ui.shortcut_pressed(Shortcut::command('f')) {
@@ -1017,7 +1060,6 @@ impl Transcriber {
         let mut reassign: Option<(std::ops::Range<usize>, usize)> = None;
         let mut save_voice: Option<usize> = None;
         let mut play_from: Option<f32> = None;
-        let mut stop_playing = false;
         let mut start_edit: Option<(usize, String)> = None;
         let mut finish_edit: Option<bool> = None;
         let mut step_search: Option<isize> = None;
@@ -1052,10 +1094,13 @@ impl Transcriber {
         let show_translation = &mut self.show_translation;
         let mut ai_action: Option<Ai> = None;
         let mut close_summary = false;
+        let summary_open = &mut self.summary_open;
+        let paused_at = self.paused_at;
+        let mut playback: Option<Playback> = None;
         ui.card().w_fill().fill().p(0).children(|ui| {
             ui.row().w_fill().px(20).py(14).gap(12).items_center().children(|ui| {
-                ui.column().gap(2).children(|ui| {
-                    ui.heading(doc.title());
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.heading(doc.title()).truncate();
                     let mut meta = clock(doc.duration);
                     if !doc.names.is_empty() {
                         let _ = write!(meta, " · {} Sprecher", doc.names.len());
@@ -1065,11 +1110,10 @@ impl Transcriber {
                     }
                     ui.text(meta).muted().text_sm();
                 });
-                ui.spacer();
                 let input = ui
                     .text_input(search)
                     .placeholder("Suchen (Strg+F)")
-                    .w(200)
+                    .w(180)
                     .response();
                 if focus_search {
                     ui.focus(&input);
@@ -1189,12 +1233,13 @@ impl Transcriber {
                 doc.dirty |= renamed;
             }
             if let Some(summary) = &doc.summary {
-                let (jump, closed) = summary_panel(ui, summary);
+                let (jump, closed) = summary_panel(ui, summary, summary_open);
                 seek = seek.or(jump);
                 close_summary = closed;
             }
             if doc.finished && !doc.segments.is_empty() {
-                seek = seek.or(timeline(ui, doc, playing_at, scrub));
+                playback = playback_row(ui, playing_at.or(paused_at), doc.duration, playing_at.is_some());
+                seek = seek.or(timeline(ui, doc, playing_at.or(paused_at), scrub));
             }
             statistics_dialog(ui, doc);
             ui.separator();
@@ -1291,13 +1336,7 @@ impl Transcriber {
             if let Some(row) = scroll_to.take() {
                 ui.scroll_to_row(&list, row);
             }
-            if let Some(at) = playing_at {
-                ui.separator();
-                ui.row().w_fill().px(20).py(10).gap(12).items_center().children(|ui| {
-                    stop_playing = ui.button("Stopp").icon(IconName::Stop).outline().small().clicked();
-                    ui.text(format_args!("{} / {}", clock(at), clock(doc.duration))).mono().text_sm();
-                });
-            }
+
         });
         if let Some(step) = step_search.filter(|_| !hits.is_empty()) {
             let n = hits.len() as isize;
@@ -1337,11 +1376,29 @@ impl Transcriber {
                 }
             }
         }
-        if let Some(from) = play_from.or(seek) {
-            self.play(ui, from);
+        // Space plays and pauses, unless a text field takes it.
+        if playback.is_none() && ui.key_pressed(Key::Space) && self.doc.as_ref().is_some_and(|d| d.finished) {
+            playback = Some(Playback::Toggle);
         }
-        if stop_playing {
-            self.player = None;
+        match playback {
+            Some(Playback::Toggle) => match self.player.take() {
+                Some(player) => self.paused_at = Some(player.position()),
+                None => play_from = play_from.or(Some(self.paused_at.unwrap_or(0.0))),
+            },
+            Some(Playback::Skip(by)) => {
+                let at = self.player.as_ref().map(Player::position).or(self.paused_at).unwrap_or(0.0);
+                let to = (at + by).max(0.0);
+                if self.player.is_some() {
+                    play_from = Some(to);
+                } else {
+                    self.paused_at = Some(to);
+                }
+            }
+            None => {}
+        }
+        if let Some(from) = play_from.or(seek) {
+            self.paused_at = None;
+            self.play(ui, from);
         }
         if let Some((from, into)) = merge {
             let doc = self.doc.as_mut().unwrap();
@@ -1514,8 +1571,14 @@ impl Transcriber {
         let today = chrono::Local::now().date_naive();
         let theme = ui.theme();
         ui.column().w(270).h_fill().p(12).gap(6).bg_muted().children(|ui| {
-            ui.row().px(8).pt(4).children(|ui| {
-                ui.text("Verlauf").font_weight(FontWeight::SEMIBOLD);
+            ui.row().px(8).pt(4).pb(10).gap(10).items_center().children(|ui| {
+                if let Ok(icon) = cpui::Bitmap::from_png(include_bytes!("../assets/transcriber-64.png")) {
+                    ui.image(&icon).w(28).h(28);
+                }
+                ui.text("Transcriber").text_size(18).font_weight(FontWeight::SEMIBOLD);
+            });
+            ui.row().px(8).children(|ui| {
+                ui.text("Verlauf").muted().text_sm().font_weight(FontWeight::SEMIBOLD);
             });
             if self.history.is_empty() {
                 ui.row().px(8).children(|ui| {
@@ -1571,6 +1634,9 @@ impl Transcriber {
             match doc::load(&id) {
                 Ok(doc) => {
                     self.doc = Some(doc);
+                    // A summary read before shows as one line.
+                    self.summary_open = false;
+                    self.paused_at = None;
                     self.load_audio(ui);
                 }
                 Err(e) => self.error = Some(format!("Verlauf laden: {e:#}")),
@@ -1666,6 +1732,32 @@ fn statistics_dialog(ui: &mut Ui<'_>, doc: &Doc) {
             }
         });
     });
+}
+
+/// What the playback buttons asked for.
+enum Playback {
+    Toggle,
+    /// Jump by this many seconds.
+    Skip(f32),
+}
+
+/// Play or pause, ten seconds back and forward, and the time.
+fn playback_row(ui: &mut Ui<'_>, at: Option<f32>, duration: f32, playing: bool) -> Option<Playback> {
+    let mut action = None;
+    ui.row().w_fill().px(20).pb(6).gap(4).items_center().children(|ui| {
+        let (label, icon) = if playing { ("Pause", IconName::Pause) } else { ("Abspielen", IconName::Play) };
+        if ui.button(label).icon(icon).outline().small().tooltip("Leertaste").clicked() {
+            action = Some(Playback::Toggle);
+        }
+        if ui.button("").icon(IconName::SkipBack).ghost().small().tooltip("10 Sekunden zurück").clicked() {
+            action = Some(Playback::Skip(-10.0));
+        }
+        if ui.button("").icon(IconName::SkipForward).ghost().small().tooltip("10 Sekunden vor").clicked() {
+            action = Some(Playback::Skip(10.0));
+        }
+        ui.text(format_args!("{} / {}", clock(at.unwrap_or(0.0)), clock(duration))).mono().muted().text_sm();
+    });
+    action
 }
 
 /// Height of the waveform and of the speaker lane below it.
@@ -2130,7 +2222,10 @@ mod finished_tests {
         }
         doc.duration = 90.0;
         doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
-        let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();
+        if std::env::var("TRANSCRIBER_EMPTY").is_ok() {
+            app.doc = None;
+        }
+        let mut target = cpui::Offscreen::new(1320.0, 860.0, 1.0).unwrap();
         let theme = if std::env::var("TRANSCRIBER_DARK").is_ok() { cpui::Theme::dark() } else { cpui::Theme::light() };
         let mut ctx = cpui::Context::new(theme);
         // `TRANSCRIBER_DIALOG` names a dialog to show open.
@@ -2208,7 +2303,7 @@ mod live_tests {
             std::env::var("TRANSCRIBER_FILES").unwrap().split(',').map(PathBuf::from).collect();
         let mut app = Transcriber { open_at_start: None, appearance_applied: true, ..Transcriber::default() };
         app.speakers = Speakers::Off;
-        let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();
+        let mut target = cpui::Offscreen::new(1320.0, 860.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         struct Enqueue(Transcriber, Vec<PathBuf>);
         impl App for Enqueue {
