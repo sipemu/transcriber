@@ -50,6 +50,9 @@ pub struct Doc {
     pub dirty: bool,
 }
 
+/// Words Whisper gave a lower probability count as unsure.
+pub const UNSURE_WORD: f32 = 0.4;
+
 /// How one speaker took part in the conversation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpeakerStats {
@@ -334,6 +337,95 @@ impl Doc {
     }
 
     /// The transcript as plain text, Markdown or SubRip subtitles, chosen by the file extension.
+    /// The paragraph's words, each with whether Whisper was unsure of it.
+    pub fn marked_words(&self, paragraph: &Paragraph) -> Vec<(String, bool)> {
+        let mut words = Vec::new();
+        for s in &self.segments[paragraph.segments.clone()] {
+            if s.words.is_empty() {
+                words.extend(s.text.split_whitespace().map(|w| (w.to_string(), false)));
+            } else {
+                words.extend(s.words.iter().map(|w| (w.text.clone(), w.probability < UNSURE_WORD)));
+            }
+        }
+        words
+    }
+
+    /// The paragraph's text with each unsure word wrapped by `mark`.
+    pub fn text_marked(&self, paragraph: &Paragraph, mark: impl Fn(&str) -> String) -> String {
+        let mut text = String::new();
+        for (word, unsure) in self.marked_words(paragraph) {
+            if !text.is_empty() && !word.starts_with(['.', ',', '?', '!', ':', ';']) {
+                text.push(' ');
+            }
+            text.push_str(&if unsure { mark(&word) } else { word });
+        }
+        text
+    }
+
+    /// Notes on a paragraph whose speaker is uncertain or where others talk at the same time,
+    /// such as "Sprecher unsicher, 58 %; überlappend mit Ben".
+    pub fn paragraph_notes(&self, paragraph: &Paragraph) -> Option<String> {
+        let mut notes = Vec::new();
+        if let Some(sp) = paragraph.speaker {
+            if let Some(&p) = self.probabilities(paragraph).get(sp) {
+                if p < speakers::UNCERTAIN_BELOW {
+                    notes.push(format!("Sprecher unsicher, {:.0} %", p * 100.0));
+                }
+            }
+        }
+        let others = self.overlaps(paragraph);
+        if !others.is_empty() {
+            let names: Vec<&str> = others.iter().map(|&o| self.name(o)).collect();
+            notes.push(format!("überlappend mit {}", names.join(", ")));
+        }
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
+    /// The transcript as text, Markdown or SubRip subtitles, chosen by the file extension.
+    /// With `marked`, unsure words are marked ([Wort?] in text, ==Wort== in Markdown) and
+    /// paragraphs with an uncertain speaker or overlapping speech get a note.
+    pub fn export_marked(&self, extension: &str, marked: bool) -> String {
+        if !marked || extension == "srt" {
+            return self.export(extension);
+        }
+        let mut out = String::new();
+        let markdown = extension == "md";
+        if markdown {
+            let _ = writeln!(out, "# {}\n", self.title());
+            for line in self.details.lines() {
+                let _ = writeln!(out, "{line}  ");
+            }
+            let _ = writeln!(out, "\n_==Markiert==: Wörter, die Whisper nicht sicher erkannt hat._\n");
+        } else {
+            let _ = writeln!(out, "[Wort?] = nicht sicher erkannt\n");
+        }
+        for p in self.paragraphs() {
+            let who = p.speaker.map(|sp| self.name(sp).to_string());
+            let note = self.paragraph_notes(&p).map(|n| format!(" ({n})")).unwrap_or_default();
+            match (markdown, who) {
+                (true, Some(who)) => {
+                    let _ = writeln!(out, "**{who}** · _{}_{note}  ", clock(p.start));
+                }
+                (true, None) => {
+                    let _ = writeln!(out, "_{}_{note}  ", clock(p.start));
+                }
+                (false, Some(who)) => {
+                    let _ = writeln!(out, "[{}] {who}:{note}", clock(p.start));
+                }
+                (false, None) => {
+                    let _ = writeln!(out, "[{}]{note}", clock(p.start));
+                }
+            }
+            let text = if markdown {
+                self.text_marked(&p, |w| format!("=={w}=="))
+            } else {
+                self.text_marked(&p, |w| format!("[{w}?]"))
+            };
+            let _ = writeln!(out, "{text}\n");
+        }
+        out.trim_end().to_string() + "\n"
+    }
+
     pub fn export(&self, extension: &str) -> String {
         let mut out = String::new();
         match extension {
@@ -563,6 +655,17 @@ mod tests {
         d.details.place = "Vereinsheim".into();
         assert_eq!(d.title(), "Abteilungssitzung Dezember");
         assert_eq!(d.details.lines(), ["Ort: Vereinsheim"]);
+    }
+
+    #[test]
+    fn marks_unsure_words_in_exports() {
+        let word = |text: &str, probability| crate::transcribe::Word { start: 0.0, end: 0.3, text: text.into(), probability };
+        let mut d = doc();
+        d.segments[0].words = vec![word("Hallo", 0.9)];
+        d.segments[1].words = vec![word("zusammen.", 0.2)];
+        assert!(d.export_marked("txt", true).contains("Hallo [zusammen.?]"));
+        assert!(d.export_marked("md", true).contains("Hallo ==zusammen.=="));
+        assert!(d.export_marked("txt", false).contains("Hallo zusammen."));
     }
 
     #[test]

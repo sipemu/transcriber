@@ -30,6 +30,8 @@ pub struct Settings {
     pub gpu_speakers: bool,
     /// A chime when a recording starts and stops.
     pub sounds: bool,
+    /// Mark unsure words, uncertain speakers and overlaps in exports.
+    pub export_unsure: bool,
     /// A shell command that rewrites dictated text (text on its input, result on its output).
     pub dictation_hook: String,
 }
@@ -50,6 +52,7 @@ impl Default for Settings {
             gpu_speakers: false,
             sounds: true,
             dictation_hook: String::new(),
+            export_unsure: true,
         }
     }
 }

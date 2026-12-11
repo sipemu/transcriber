@@ -40,7 +40,7 @@ fn paragraphs(doc: &Doc) -> Vec<(String, Option<String>, String)> {
         .collect()
 }
 
-pub fn docx(doc: &Doc, path: &Path) -> Result<()> {
+pub fn docx(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
     use docx_rs::{Docx, Paragraph, Run};
     let heading = |text: &str, size: usize| Paragraph::new().add_run(Run::new().add_text(text).bold().size(size));
     let mut file = Docx::new().add_paragraph(heading(&doc.title(), 36));
@@ -54,19 +54,38 @@ pub fn docx(doc: &Doc, path: &Path) -> Result<()> {
         }
     }
     file = file.add_paragraph(heading("Transkript", 28));
-    for (time, speaker, text) in paragraphs(doc) {
+    if marked {
+        let note = Run::new().add_text("Gelb hinterlegt: nicht sicher erkannte Wörter.").italic().color("777777");
+        file = file.add_paragraph(Paragraph::new().add_run(note));
+    }
+    for (p, (time, speaker, text)) in doc.paragraphs().iter().zip(paragraphs(doc)) {
         let mut head = Paragraph::new().add_run(Run::new().add_text(format!("{time}  ")).color("777777"));
         if let Some(speaker) = speaker {
             head = head.add_run(Run::new().add_text(speaker).bold());
         }
-        file = file.add_paragraph(head).add_paragraph(Paragraph::new().add_run(Run::new().add_text(text)));
+        if let Some(note) = doc.paragraph_notes(p).filter(|_| marked) {
+            head = head.add_run(Run::new().add_text(format!("  ({note})")).italic().color("B45309"));
+        }
+        let mut body = Paragraph::new();
+        if marked {
+            for (i, (word, unsure)) in doc.marked_words(p).into_iter().enumerate() {
+                if i > 0 && !word.starts_with(['.', ',', '?', '!', ':', ';']) {
+                    body = body.add_run(Run::new().add_text(" "));
+                }
+                let run = Run::new().add_text(word);
+                body = body.add_run(if unsure { run.highlight("yellow") } else { run });
+            }
+        } else {
+            body = body.add_run(Run::new().add_text(text));
+        }
+        file = file.add_paragraph(head).add_paragraph(body);
     }
     let out = std::fs::File::create(path)?;
     file.build().pack(out).context("Word-Datei konnte nicht geschrieben werden")?;
     Ok(())
 }
 
-pub fn pdf(doc: &Doc, path: &Path) -> Result<()> {
+pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
     use genpdf::{Element as _, elements, fonts, style};
     let Some(family) = FONT_DIRS
         .iter()
@@ -97,14 +116,32 @@ pub fn pdf(doc: &Doc, path: &Path) -> Result<()> {
     }
     pdf.push(elements::Break::new(1.0));
     pdf.push(section("Transkript"));
-    for (time, speaker, text) in paragraphs(doc) {
+    let orange = style::Style::new().with_color(style::Color::Rgb(180, 83, 9));
+    if marked {
+        pdf.push(elements::Paragraph::new("Orange und kursiv: nicht sicher erkannte Wörter.").styled(grey.italic().with_font_size(9)));
+    }
+    for (p, (time, speaker, text)) in doc.paragraphs().iter().zip(paragraphs(doc)) {
         pdf.push(elements::Break::new(0.4));
         let mut head = elements::Paragraph::default().styled_string(format!("{time}  "), grey);
         if let Some(speaker) = speaker {
             head = head.styled_string(speaker, style::Style::new().bold());
         }
+        if let Some(note) = doc.paragraph_notes(p).filter(|_| marked) {
+            head = head.styled_string(format!("  ({note})"), orange.italic());
+        }
         pdf.push(head);
-        pdf.push(elements::Paragraph::new(text));
+        if marked {
+            let mut body = elements::Paragraph::default();
+            for (i, (word, unsure)) in doc.marked_words(p).into_iter().enumerate() {
+                if i > 0 && !word.starts_with(['.', ',', '?', '!', ':', ';']) {
+                    body = body.string(" ");
+                }
+                body = if unsure { body.styled_string(word, orange.italic()) } else { body.string(word) };
+            }
+            pdf.push(body);
+        } else {
+            pdf.push(elements::Paragraph::new(text));
+        }
     }
     pdf.render_to_file(path).context("PDF konnte nicht geschrieben werden")?;
     Ok(())
@@ -134,8 +171,8 @@ mod tests {
     fn writes_word_and_pdf() {
         let dir = std::env::temp_dir();
         let (word, pdf_path) = (dir.join("transcriber-test.docx"), dir.join("transcriber-test.pdf"));
-        docx(&doc(), &word).unwrap();
-        pdf(&doc(), &pdf_path).unwrap();
+        docx(&doc(), &word, true).unwrap();
+        pdf(&doc(), &pdf_path, true).unwrap();
         assert!(std::fs::read(&word).unwrap().starts_with(b"PK"));
         assert!(std::fs::read(&pdf_path).unwrap().starts_with(b"%PDF"));
         if std::env::var("TRANSCRIBER_KEEP").is_err() {

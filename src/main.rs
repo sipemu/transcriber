@@ -210,8 +210,7 @@ fn remote_commands(args: &[std::ffi::OsString], cwd: &Path) -> Vec<Remote> {
         .collect()
 }
 
-/// Words Whisper gave a lower probability are shaded.
-const UNSURE_WORD: f32 = 0.4;
+use doc::UNSURE_WORD;
 
 const AUDIO_EXTENSIONS: [&str; 10] =
     ["wav", "mp3", "m4a", "ogg", "opus", "flac", "aac", "webm", "mp4", "mkv"];
@@ -368,6 +367,7 @@ struct Transcriber {
     gpu_speakers: bool,
     sounds: bool,
     dictation_hook: String,
+    export_unsure: bool,
     /// The dictation being spoken.
     dictation: Option<Recording>,
     /// Whether dictated speech is being transcribed.
@@ -393,8 +393,14 @@ impl Default for Transcriber {
             .or_else(|| all.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
         let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
-        let (saved_llm, saved_key, saved_gpu, saved_sounds, saved_hook) =
-            (saved.llm, saved.api_key.clone(), saved.gpu_speakers, saved.sounds, saved.dictation_hook.clone());
+        let (saved_llm, saved_key, saved_gpu, saved_sounds, saved_hook, saved_unsure) = (
+            saved.llm,
+            saved.api_key.clone(),
+            saved.gpu_speakers,
+            saved.sounds,
+            saved.dictation_hook.clone(),
+            saved.export_unsure,
+        );
         Transcriber {
             model,
             language,
@@ -436,6 +442,7 @@ impl Default for Transcriber {
             gpu_speakers: saved_gpu,
             sounds: saved_sounds,
             dictation_hook: saved_hook,
+            export_unsure: saved_unsure,
             dictation: None,
             dictating: false,
             logged_error: None,
@@ -479,6 +486,7 @@ impl Transcriber {
             gpu_speakers: self.gpu_speakers,
             sounds: self.sounds,
             dictation_hook: self.dictation_hook.clone(),
+            export_unsure: self.export_unsure,
         }
     }
 
@@ -1033,6 +1041,8 @@ impl Transcriber {
                         }
                     });
                 ui.switch(&mut self.sounds, "Ton bei Start und Stopp der Aufnahme");
+                ui.switch(&mut self.export_unsure, "Unsicherheiten im Export markieren")
+                    .tooltip("Unsichere Wörter, Sprecher und Überlappungen in Text, Markdown, Word und PDF");
                 ui.field("Diktieren")
                     .description("Eine Taste für transcriber --toggle-dictation festlegen (KDE: Systemeinstellungen → Kurzbefehle → Befehl hinzufügen). Erster Druck: sprechen; zweiter: Text wird ins aktive Fenster eingefügt. Optional schreibt ein Befehl den Text vorher um, z. B. ein Skript, das Füllwörter entfernt.")
                     .children(|ui| {
@@ -1673,9 +1683,9 @@ impl Transcriber {
         if let Some(path) = ui.file_dialog_result("export").and_then(|p| p.first()).cloned() {
             let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("txt").to_lowercase();
             let written = match extension.as_str() {
-                "docx" => export::docx(doc, &path),
-                "pdf" => export::pdf(doc, &path),
-                other => std::fs::write(&path, doc.export(other)).map_err(Into::into),
+                "docx" => export::docx(doc, &path, self.export_unsure),
+                "pdf" => export::pdf(doc, &path, self.export_unsure),
+                other => std::fs::write(&path, doc.export_marked(other, self.export_unsure)).map_err(Into::into),
             };
             match written {
                 Ok(()) => {
