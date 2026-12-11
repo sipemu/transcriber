@@ -15,7 +15,11 @@ if [ "$1" = "--remove" ]; then
 fi
 ./build.sh
 mkdir -p "$opt" "$apps" "$icons/256x256/apps" "$icons/scalable/apps"
-cp target/release/transcriber target/release/libonnxruntime.so target/release/libsherpa-onnx-c-api.so "$opt/"
+# Copied beside and renamed: a running app keeps its old files until it restarts.
+for f in transcriber libonnxruntime.so libsherpa-onnx-c-api.so; do
+    cp "target/release/$f" "$opt/$f.new"
+    mv -f "$opt/$f.new" "$opt/$f"
+done
 cp assets/transcriber-256.png "$icons/256x256/apps/transcriber.png"
 cp assets/transcriber.svg "$icons/scalable/apps/transcriber.svg"
 sed "s|@BIN@|$opt/transcriber|" assets/transcriber.desktop > "$apps/transcriber.desktop"
