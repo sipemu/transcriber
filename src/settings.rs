@@ -22,6 +22,10 @@ pub struct Settings {
     pub skip_silence: bool,
     /// "system", "light" or "dark".
     pub appearance: String,
+    /// The language model for summaries and translations.
+    pub llm: crate::llm::Provider,
+    /// The Anthropic API key, kept in this file; empty means `ANTHROPIC_API_KEY`.
+    pub api_key: String,
 }
 
 impl Default for Settings {
@@ -35,6 +39,8 @@ impl Default for Settings {
             vocabulary_list: 0,
             skip_silence: true,
             appearance: "system".into(),
+            llm: crate::llm::Provider::Local,
+            api_key: String::new(),
         }
     }
 }

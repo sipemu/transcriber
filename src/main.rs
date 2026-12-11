@@ -6,6 +6,7 @@ mod doc;
 mod download;
 mod export;
 mod live;
+mod llm;
 mod pipeline;
 mod player;
 mod recorder;
@@ -67,6 +68,106 @@ const SPEAKER_MODES: [(Speakers, &str); 7] = [
     (Speakers::Off, "Aus"),
 ];
 
+/// What the language model menu asked for.
+enum Ai {
+    Summarize,
+    Translate(&'static str),
+    WhisperEnglish,
+}
+
+/// The summary with clickable times. Returns where to play from if a time was clicked, and
+/// whether the panel was closed.
+fn summary_panel(ui: &mut Ui<'_>, summary: &str) -> (Option<f32>, bool) {
+    let mut jump = None;
+    let mut closed = false;
+    ui.column().w_fill().px(20).pb(14).children(|ui| {
+        ui.column().w_fill().max_w(TEXT_WIDTH + 88.0).p(14).gap(6).rounded_md().bg_muted().children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text("Protokoll").font_weight(FontWeight::SEMIBOLD);
+                ui.spacer();
+                closed = ui
+                    .button("")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .small()
+                    .tooltip("Zusammenfassung entfernen")
+                    .clicked();
+            });
+            for (i, line) in summary.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+                ui.key(i, |ui| {
+                    if let Some(heading) = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")) {
+                        ui.row().pt(6).children(|ui| {
+                            ui.text(heading).text_sm().font_weight(FontWeight::SEMIBOLD);
+                        });
+                        return;
+                    }
+                    let (bullet, rest) = match line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                        Some(rest) => ("• ", rest),
+                        None => ("", line),
+                    };
+                    let clicked = ui
+                        .rich_text(|t| {
+                            t.text(bullet);
+                            for (text, time) in split_times(rest) {
+                                match time {
+                                    Some(seconds) => {
+                                        t.link(text, seconds);
+                                    }
+                                    None => {
+                                        t.text(text);
+                                    }
+                                }
+                            }
+                        })
+                        .line_height(24)
+                        .selectable()
+                        .clicked_key();
+                    if let Some(seconds) = clicked {
+                        jump = Some(seconds as f32);
+                    }
+                });
+            }
+        });
+    });
+    (jump, closed)
+}
+
+/// Splits text at times written as [mm:ss] or [h:mm:ss]; each time comes with its seconds.
+fn split_times(text: &str) -> Vec<(&str, Option<u32>)> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find(']').map(|c| open + c) else { break };
+        let inside = &rest[open + 1..close];
+        let seconds = inside
+            .split(':')
+            .map(|n| n.trim().parse::<u32>().ok())
+            .collect::<Option<Vec<u32>>>()
+            .filter(|n| (2..=3).contains(&n.len()))
+            .map(|n| n.iter().fold(0, |acc, x| acc * 60 + x));
+        match seconds {
+            Some(s) => {
+                if open > 0 {
+                    parts.push((&rest[..open], None));
+                }
+                parts.push((&rest[open..=close], Some(s)));
+            }
+            None => parts.push((&rest[..=close], None)),
+        }
+        rest = &rest[close + 1..];
+    }
+    if !rest.is_empty() {
+        parts.push((rest, None));
+    }
+    parts
+}
+
+/// Paragraphs per request when translating: few enough for the local model's answer length.
+const TRANSLATION_BATCH: usize = 30;
+
+/// Languages the language model translates into, by their German name.
+const TARGET_LANGUAGES: [&str; 6] = ["Englische", "Deutsche", "Französische", "Spanische", "Italienische", "Polnische"];
+
 /// The widest a paragraph's text gets, about 80 characters.
 const TEXT_WIDTH: f32 = 760.0;
 
@@ -92,6 +193,10 @@ enum Event {
     Downloaded(Result<()>),
     VoiceRecorded(Result<PathBuf>),
     VoiceLearned(Result<Voice>),
+    /// What a language model is doing for the transcript with this id.
+    AiStatus(String, String),
+    Summary(String, Result<String>),
+    Translated(String, Result<doc::Translation>),
     /// A segment transcribed while recording, for the live transcript with this id.
     LiveSegment(String, transcribe::Segment),
     /// The decoded audio of the transcript with this id, for playing it.
@@ -192,6 +297,14 @@ struct Transcriber {
     live_stop: Option<Arc<AtomicBool>>,
     /// Files waiting to be transcribed after the current one.
     queue: VecDeque<PathBuf>,
+    llm: llm::Provider,
+    api_key: String,
+    /// What a language model is doing, while it works.
+    ai_status: Option<String>,
+    /// Show the translation instead of the original text.
+    show_translation: bool,
+    /// The next transcription writes English (Whisper's own translation).
+    translate_next: bool,
     /// When the open transcript last changed, to save it a moment later.
     changed_at: Instant,
 }
@@ -208,6 +321,7 @@ impl Default for Transcriber {
             .or_else(|| MODELS.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
         let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
+        let (saved_llm, saved_key) = (saved.llm, saved.api_key.clone());
         Transcriber {
             model,
             language,
@@ -235,6 +349,11 @@ impl Default for Transcriber {
             scrub: None,
             live_stop: None,
             queue: VecDeque::new(),
+            llm: saved_llm,
+            api_key: saved_key,
+            ai_status: None,
+            show_translation: true,
+            translate_next: false,
             changed_at: Instant::now(),
             recording: None,
             levels: VecDeque::new(),
@@ -267,6 +386,8 @@ impl Transcriber {
             vocabulary_list: self.vocabulary_list,
             skip_silence: self.skip_silence,
             appearance: appearance_name(self.appearance).into(),
+            llm: self.llm,
+            api_key: self.api_key.clone(),
         }
     }
 
@@ -363,6 +484,40 @@ impl Transcriber {
                             self.voices = voices::load();
                         }
                         Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                    }
+                }
+                Event::AiStatus(id, status) => {
+                    if self.doc.as_ref().is_some_and(|d| d.id == id) {
+                        self.ai_status = Some(status);
+                    }
+                }
+                Event::Summary(id, result) => {
+                    self.ai_status = None;
+                    match result {
+                        Ok(summary) => match self.doc.as_mut().filter(|d| d.id == id) {
+                            Some(doc) => {
+                                doc.summary = Some(summary);
+                                doc.dirty = true;
+                            }
+                            None => self.store_in_history(&id, |d| d.summary = Some(summary)),
+                        },
+                        Err(e) => self.error = Some(format!("Zusammenfassung: {e:#}")),
+                    }
+                }
+                Event::Translated(id, result) => {
+                    self.ai_status = None;
+                    match result {
+                        Ok(translation) => {
+                            self.show_translation = true;
+                            match self.doc.as_mut().filter(|d| d.id == id) {
+                                Some(doc) => {
+                                    doc.translation = Some(translation);
+                                    doc.dirty = true;
+                                }
+                                None => self.store_in_history(&id, |d| d.translation = Some(translation)),
+                            }
+                        }
+                        Err(e) => self.error = Some(format!("Übersetzung: {e:#}")),
                     }
                 }
                 Event::LiveSegment(id, segment) => {
@@ -513,6 +668,7 @@ impl Transcriber {
                 language: (self.language != "auto").then_some(self.language),
                 vocabulary: self.terms(),
                 skip_silence: false,
+                translate: false,
             };
             let thread_stop = stop.clone();
             std::thread::spawn(move || {
@@ -550,6 +706,7 @@ impl Transcriber {
                 language: (self.language != "auto").then_some(self.language),
                 vocabulary: self.terms(),
                 skip_silence: self.skip_silence,
+                translate: std::mem::take(&mut self.translate_next),
             },
             speakers: self.speakers,
         };
@@ -619,6 +776,27 @@ impl Transcriber {
                 ui.field("Darstellung").children(|ui| {
                     appearance_changed = ui.select(&mut self.appearance, &APPEARANCES).w_fill().changed();
                 });
+                let providers = [
+                    (llm::Provider::Local, "Lokal auf der Grafikkarte"),
+                    (llm::Provider::Claude, "Claude (Anthropic)"),
+                ];
+                let note = match self.llm {
+                    llm::Provider::Local => format!(
+                        "Alles bleibt auf dem Rechner. Beim ersten Mal werden etwa {:.1} GB geladen.",
+                        llm::LOCAL_DOWNLOAD_GB
+                    ),
+                    llm::Provider::Claude => "Genauer; der Transkripttext wird dafür an Anthropic gesendet.".into(),
+                };
+                ui.field("Sprachmodell für Zusammenfassung und Übersetzung").description(note).children(|ui| {
+                    ui.select(&mut self.llm, &providers).w_fill();
+                });
+                if self.llm == llm::Provider::Claude {
+                    ui.field("API-Key")
+                        .description("Leer lassen, um ANTHROPIC_API_KEY zu verwenden. Wird in einstellungen.json gespeichert.")
+                        .children(|ui| {
+                            ui.text_input(&mut self.api_key).placeholder("sk-ant-…").password().w_fill();
+                        });
+                }
             });
         });
         if appearance_changed || !self.appearance_applied {
@@ -817,6 +995,10 @@ impl Transcriber {
         let loading_audio = self.pending_play.is_some();
         let scrub = &mut self.scrub;
         let mut seek: Option<f32> = None;
+        let ai_status = self.ai_status.as_deref();
+        let show_translation = &mut self.show_translation;
+        let mut ai_action: Option<Ai> = None;
+        let mut close_summary = false;
         ui.card().w_fill().fill().p(0).children(|ui| {
             ui.row().w_fill().px(20).py(14).gap(12).items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
@@ -856,6 +1038,39 @@ impl Transcriber {
                     ui.text("keine Treffer").muted().text_sm();
                 }
                 let empty = doc.segments.is_empty() || !doc.finished;
+                if let Some(status) = ai_status {
+                    ui.spinner();
+                    ui.text(status).muted().text_sm();
+                }
+                let ai = ui
+                    .button("KI")
+                    .icon(IconName::Sparkle)
+                    .outline()
+                    .disabled(empty || ai_status.is_some())
+                    .tooltip("Zusammenfassung und Übersetzung")
+                    .response();
+                ui.dropdown_menu(&ai).children(|ui| {
+                    if ui.menu_item("Zusammenfassen").icon(IconName::Text).clicked() {
+                        ai_action = Some(Ai::Summarize);
+                    }
+                    ui.submenu("Übersetzen").children(|ui| {
+                        for language in TARGET_LANGUAGES {
+                            if ui.menu_item(language.trim_end_matches('e')).clicked() {
+                                ai_action = Some(Ai::Translate(language));
+                            }
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("Englisch über Whisper (neu transkribieren)").clicked() {
+                            ai_action = Some(Ai::WhisperEnglish);
+                        }
+                    });
+                    if doc.translation.is_some() {
+                        let label = if *show_translation { "Original zeigen" } else { "Übersetzung zeigen" };
+                        if ui.menu_item(label).icon(IconName::Globe).clicked() {
+                            *show_translation = !*show_translation;
+                        }
+                    }
+                });
                 let stats = ui
                     .button("")
                     .icon(IconName::Percent)
@@ -920,8 +1135,13 @@ impl Transcriber {
                 });
                 doc.dirty |= renamed;
             }
+            if let Some(summary) = &doc.summary {
+                let (jump, closed) = summary_panel(ui, summary);
+                seek = seek.or(jump);
+                close_summary = closed;
+            }
             if doc.finished && !doc.segments.is_empty() {
-                seek = timeline(ui, doc, playing_at, scrub);
+                seek = seek.or(timeline(ui, doc, playing_at, scrub));
             }
             statistics_dialog(ui, doc);
             ui.separator();
@@ -1002,7 +1222,14 @@ impl Transcriber {
                             }
                             None => {
                                 let now = playing_at.filter(|_| playing == Some(row));
-                                paragraph_text(ui, doc, p, &query, now);
+                                let translated =
+                                    doc.translation.as_ref().filter(|_| *show_translation).and_then(|t| t.of(p));
+                                match translated {
+                                    Some(text) => {
+                                        ui.text(text).line_height(26).selectable();
+                                    }
+                                    None => paragraph_text(ui, doc, p, &query, now),
+                                }
                             }
                         }
                     });
@@ -1029,6 +1256,23 @@ impl Transcriber {
         }
         self.scroll_to = scroll_to;
 
+        match ai_action {
+            Some(Ai::Summarize) => self.summarize(ui),
+            Some(Ai::Translate(language)) => self.translate(ui, language),
+            Some(Ai::WhisperEnglish) => {
+                if let Some(source) = self.doc.as_ref().map(|d| d.source.clone()) {
+                    self.translate_next = true;
+                    self.enqueue(ui, [source]);
+                }
+            }
+            None => {}
+        }
+        if close_summary {
+            if let Some(doc) = self.doc.as_mut() {
+                doc.summary = None;
+                doc.dirty = true;
+            }
+        }
         if let Some(edit) = start_edit {
             self.editing = Some(edit);
         }
@@ -1128,6 +1372,62 @@ impl Transcriber {
         std::thread::spawn(move || {
             let audio = transcribe::load_audio(&source).map(Arc::new);
             notify.send(Event::AudioLoaded(id, audio));
+        });
+    }
+
+    fn backend(&self) -> llm::Backend {
+        llm::Backend { provider: self.llm, api_key: self.api_key.clone() }
+    }
+
+    /// Writes a result into a transcript of the history that is no longer open.
+    fn store_in_history(&mut self, id: &str, change: impl FnOnce(&mut Doc)) {
+        if let Ok(mut doc) = doc::load(id) {
+            change(&mut doc);
+            let _ = doc::save(&doc);
+        }
+    }
+
+    /// Has the language model write summary, decisions and tasks for the open transcript.
+    fn summarize(&mut self, ui: &Ui<'_>) {
+        let Some(doc) = self.doc.as_ref().filter(|d| d.finished) else { return };
+        let (text, id, backend, notify) = (llm::transcript_text(doc), doc.id.clone(), self.backend(), self.notify(ui));
+        self.ai_status = Some("Zusammenfassung wird vorbereitet…".into());
+        std::thread::spawn(move || {
+            let status = |s: String| notify.send(Event::AiStatus(id.clone(), s));
+            let result = backend.ask(llm::SUMMARY_PROMPT, &text, status);
+            notify.send(Event::Summary(id, result));
+        });
+    }
+
+    /// Has the language model translate the open transcript's paragraphs, in batches.
+    fn translate(&mut self, ui: &Ui<'_>, language: &'static str) {
+        let Some(doc) = self.doc.as_ref().filter(|d| d.finished) else { return };
+        let paragraphs: Vec<(usize, String)> =
+            doc.paragraphs().iter().map(|p| (p.segments.start, doc.text_of(p).replace('\n', " "))).collect();
+        let (id, backend, notify) = (doc.id.clone(), self.backend(), self.notify(ui));
+        self.ai_status = Some("Übersetzung wird vorbereitet…".into());
+        std::thread::spawn(move || {
+            let result = (|| {
+                let batches: Vec<&[(usize, String)]> = paragraphs.chunks(TRANSLATION_BATCH).collect();
+                let mut translated = Vec::new();
+                for (b, batch) in batches.iter().enumerate() {
+                    let lines: Vec<String> =
+                        batch.iter().enumerate().map(|(i, (_, text))| format!("{}: {text}", i + 1)).collect();
+                    let progress = format!("Übersetzung {} von {}…", b + 1, batches.len());
+                    let status = |s: String| {
+                        let s = if s.ends_with("schreibt…") { progress.clone() } else { s };
+                        notify.send(Event::AiStatus(id.clone(), s));
+                    };
+                    let answer = backend.ask(&llm::translation_prompt(language), &lines.join("\n"), status)?;
+                    for (n, text) in llm::parse_numbered(&answer) {
+                        if let Some((first, _)) = n.checked_sub(1).and_then(|i| batch.get(i)) {
+                            translated.push((*first, text));
+                        }
+                    }
+                }
+                Ok(doc::Translation { language: language.to_string(), paragraphs: translated })
+            })();
+            notify.send(Event::Translated(id, result));
         });
     }
 
@@ -1652,6 +1952,14 @@ mod tests {
     use super::*;
     use transcribe::Segment;
 
+    #[test]
+    fn finds_times_in_a_summary() {
+        let parts = split_times("Ben übernimmt das [03:12], Abschluss [1:02:03] und [Notiz].");
+        let times: Vec<_> = parts.iter().filter_map(|(_, t)| *t).collect();
+        assert_eq!(times, [192, 3723]);
+        assert_eq!(parts.iter().map(|(text, _)| *text).collect::<String>(), "Ben übernimmt das [03:12], Abschluss [1:02:03] und [Notiz].");
+    }
+
     /// Renders a transcription in progress to `TRANSCRIBER_SNAPSHOT` (a PPM file); run with
     /// `--ignored`.
     #[test]
@@ -1763,6 +2071,9 @@ mod finished_tests {
         app.search = "frankreich".into();
         app.appearance_applied = true;
         let doc = app.doc.as_mut().unwrap();
+        if std::env::var("TRANSCRIBER_SUMMARY").is_ok() {
+            doc.summary = Some("## Zusammenfassung\nDas Budget lag über dem Plan, die Zahlen aus Frankreich fehlen noch [00:21].\n## Beschlüsse\n- Thema in die nächste Runde [01:03]\n## Aufgaben\n- Buchhaltung: Zahlen Frankreich liefern – nächste Woche [00:42]".into());
+        }
         doc.duration = 90.0;
         doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
         let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();

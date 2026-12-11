@@ -28,6 +28,8 @@ pub struct Doc {
     pub recognized: Vec<Option<(String, f32)>>,
     /// Summary, decisions and tasks written by a language model, if asked for.
     pub summary: Option<String>,
+    /// The paragraphs in another language, if asked for.
+    pub translation: Option<Translation>,
     pub finished: bool,
     /// The decoded audio, loaded when the transcript is finished or opened.
     #[serde(skip)]
@@ -59,6 +61,19 @@ pub struct SpeakerStats {
     pub words: usize,
     /// Times this speaker talked while another one was speaking.
     pub interruptions: usize,
+}
+
+/// A translation of the paragraphs, each by the index of its first segment.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Translation {
+    pub language: String,
+    pub paragraphs: Vec<(usize, String)>,
+}
+
+impl Translation {
+    pub fn of(&self, paragraph: &Paragraph) -> Option<&str> {
+        self.paragraphs.iter().find(|(first, _)| *first == paragraph.segments.start).map(|(_, t)| t.as_str())
+    }
 }
 
 /// Consecutive segments of one speaker, shown as one paragraph.
@@ -109,6 +124,8 @@ impl Doc {
         segment.end = end;
         segment.words.clear();
         segment.overlap = overlap;
+        // Paragraphs shift; a translation would no longer match them.
+        self.translation = None;
         // The probabilities of the first segment stand for the paragraph.
         self.segments.drain(first + 1..segments.end);
         if self.embeddings.len() > first {

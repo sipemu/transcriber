@@ -120,6 +120,8 @@ pub struct Decode {
     pub vocabulary: String,
     /// Skip silence before decoding; avoids text made up in pauses.
     pub skip_silence: bool,
+    /// Write English whatever the language spoken.
+    pub translate: bool,
 }
 
 /// Decodes any audio or video file to 16 kHz mono f32 with ffmpeg.
@@ -212,6 +214,7 @@ impl Engine {
         // minutes of audio in ten minutes on Vulkan (whisper-rs 0.16).
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
         params.set_language(Some(decode.language.unwrap_or("auto")));
+        params.set_translate(decode.translate);
         let vocabulary = decode.vocabulary.trim();
         if !vocabulary.is_empty() {
             // Whisper continues the style of its prompt, so a sentence suits better than a list.

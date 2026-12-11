@@ -161,11 +161,13 @@ mod tests {
             Ok(n) => Speakers::Count(n.parse().unwrap()),
             Err(_) => Speakers::Auto,
         };
-        let model = *MODELS.iter().find(|m| m.name == "tiny").unwrap();
+        let file = std::env::var("TRANSCRIBER_MODEL").unwrap_or("ggml-tiny.bin".into());
+        let model = *MODELS.iter().find(|m| m.file == file).unwrap();
         if !model.is_downloaded() {
             model.download(|_| {}).unwrap();
         }
-        let settings = Settings { model, decode: Decode::default(), speakers };
+        let decode = Decode { language: Some("de"), skip_silence: true, ..Decode::default() };
+        let settings = Settings { model, decode, speakers };
         let cancel = Arc::new(AtomicBool::new(false));
         let started = std::time::Instant::now();
         let t = run(Path::new(&sample), settings, &Engine::default(), &cancel, |_| {}).unwrap();
