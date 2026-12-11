@@ -720,6 +720,15 @@ impl Transcriber {
                     ui.text("keine Treffer").muted().text_sm();
                 }
                 let empty = doc.segments.is_empty() || !doc.finished;
+                let stats = ui
+                    .button("")
+                    .icon(IconName::Percent)
+                    .outline()
+                    .disabled(empty || doc.names.is_empty())
+                    .tooltip("Gesprächsstatistik");
+                if stats.clicked() {
+                    ui.open_dialog("stats");
+                }
                 copy = ui.button("").icon(IconName::Copy).outline().disabled(empty).tooltip("Kopieren").clicked();
                 export = ui.button("Exportieren…").icon(IconName::Save).outline().disabled(empty).clicked();
                 close = ui
@@ -778,6 +787,7 @@ impl Transcriber {
             if doc.finished && !doc.segments.is_empty() {
                 seek = timeline(ui, doc, playing_at, scrub);
             }
+            statistics_dialog(ui, doc);
             ui.separator();
             if doc.segments.is_empty() {
                 ui.column().fill().items_center().justify_center().children(|ui| {
@@ -1081,6 +1091,44 @@ impl Transcriber {
             }
         }
     }
+}
+
+/// Speaking shares as bars, with turns, longest turn, words and interruptions per speaker.
+fn statistics_dialog(ui: &mut Ui<'_>, doc: &Doc) {
+    ui.dialog("stats").title("Gesprächsstatistik").children(|ui| {
+        let stats = doc.statistics();
+        ui.column().w(460).gap(14).children(|ui| {
+            for (i, s) in stats.iter().enumerate() {
+                ui.key(i, |ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            speaker_dot(ui, i);
+                            ui.text(doc.name(i)).font_weight(FontWeight::SEMIBOLD);
+                            ui.spacer();
+                            ui.text(format_args!("{:.0} % · {}", s.share * 100.0, clock(s.time))).mono().text_sm();
+                        });
+                        let share = s.share;
+                        ui.canvas(cpui::Sizing::FILL, 8).paint(|p| {
+                            let (w, h) = p.size();
+                            let track = p.theme().muted;
+                            p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, track);
+                            p.rounded(Rect::new(0.0, 0.0, (w * share).max(h), h), 4.0, speaker_color(i));
+                        });
+                        let turns = if s.turns == 1 { "Beitrag" } else { "Beiträge" };
+                        ui.text(format_args!(
+                            "{} {turns} · längster {} · {} Wörter · {}× dazwischengeredet",
+                            s.turns,
+                            clock(s.longest),
+                            s.words,
+                            s.interruptions
+                        ))
+                        .muted()
+                        .text_sm();
+                    });
+                });
+            }
+        });
+    });
 }
 
 /// Height of the waveform and of the speaker lane below it.
@@ -1531,12 +1579,24 @@ mod finished_tests {
         let doc = app.doc.as_mut().unwrap();
         doc.duration = 90.0;
         doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
-        app.scrub = Some(30.0);
         let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();
         let theme = if std::env::var("TRANSCRIBER_DARK").is_ok() { cpui::Theme::dark() } else { cpui::Theme::light() };
         let mut ctx = cpui::Context::new(theme);
-        for _ in 0..3 {
+        // `TRANSCRIBER_DIALOG` names a dialog to show open.
+        struct WithDialog(Transcriber, Option<String>);
+        impl App for WithDialog {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(key) = self.1.take() {
+                    ui.open_dialog(key.as_str());
+                }
+                self.0.ui(ui);
+            }
+        }
+        let mut app = WithDialog(app, std::env::var("TRANSCRIBER_DIALOG").ok());
+        // Popups fade in; wait them out.
+        for _ in 0..8 {
             ctx.frame(&mut target, &mut app);
+            std::thread::sleep(Duration::from_millis(60));
         }
         let shot = target.snapshot();
         let mut ppm = format!("P6 {} {} 255\n", shot.width, shot.height).into_bytes();

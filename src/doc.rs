@@ -41,6 +41,21 @@ pub struct Doc {
     pub dirty: bool,
 }
 
+/// How one speaker took part in the conversation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpeakerStats {
+    /// Speaking time in seconds and as a share of everyone's.
+    pub time: f32,
+    pub share: f32,
+    /// Turns: stretches of speech without another speaker in between.
+    pub turns: usize,
+    /// The longest turn in seconds.
+    pub longest: f32,
+    pub words: usize,
+    /// Times this speaker talked while another one was speaking.
+    pub interruptions: usize,
+}
+
 /// Consecutive segments of one speaker, shown as one paragraph.
 pub struct Paragraph {
     pub start: f32,
@@ -147,6 +162,39 @@ impl Doc {
             return Vec::new();
         }
         sum.iter().map(|p| p / weight).collect()
+    }
+
+    /// How each speaker took part, in the order of `names`.
+    pub fn statistics(&self) -> Vec<SpeakerStats> {
+        let mut stats = vec![SpeakerStats::default(); self.names.len()];
+        let mut turn: Option<(usize, f32, f32)> = None;
+        let close = |turn: Option<(usize, f32, f32)>, stats: &mut Vec<SpeakerStats>| {
+            if let Some((sp, start, end)) = turn {
+                stats[sp].turns += 1;
+                stats[sp].longest = stats[sp].longest.max(end - start);
+            }
+        };
+        for s in &self.segments {
+            let Some(sp) = s.speaker.filter(|&sp| sp < stats.len()) else { continue };
+            stats[sp].time += s.end - s.start;
+            stats[sp].words += s.text.split_whitespace().count();
+            if let Some(o) = s.overlap.filter(|&o| o < stats.len()) {
+                stats[o].interruptions += 1;
+            }
+            match &mut turn {
+                Some((current, _, end)) if *current == sp => *end = s.end,
+                _ => {
+                    close(turn.take(), &mut stats);
+                    turn = Some((sp, s.start, s.end));
+                }
+            }
+        }
+        close(turn, &mut stats);
+        let total: f32 = stats.iter().map(|s| s.time).sum();
+        for s in &mut stats {
+            s.share = if total > 0.0 { s.time / total } else { 0.0 };
+        }
+        stats
     }
 
     /// Speaking time per speaker in seconds.
@@ -391,6 +439,20 @@ mod tests {
             finished: true,
             ..Doc::default()
         }
+    }
+
+    #[test]
+    fn counts_turns_and_interruptions() {
+        let mut d = doc();
+        d.segments.push(Segment { start: 6.0, end: 7.0, text: "Ja".into(), speaker: Some(0), ..Segment::default() });
+        d.segments[2].overlap = Some(0);
+        let stats = d.statistics();
+        assert_eq!(stats[0].turns, 2);
+        assert_eq!(stats[0].longest, 4.0);
+        assert_eq!(stats[0].words, 3);
+        assert_eq!(stats[0].interruptions, 1);
+        assert_eq!(stats[1].turns, 1);
+        assert!((stats[0].share - 5.0 / 7.0).abs() < 1e-6);
     }
 
     #[test]
