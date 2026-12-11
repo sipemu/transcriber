@@ -31,6 +31,15 @@ pub struct Turn {
     pub speaker: usize,
 }
 
+/// Where onnxruntime runs the speaker models: "cuda" when the app runs with sherpa-onnx's GPU
+/// libraries (see `gpu.rs`), else "cpu".
+pub fn provider() -> &'static str {
+    match std::env::var("TRANSCRIBER_SHERPA_PROVIDER").as_deref() {
+        Ok("cuda") => "cuda",
+        _ => "cpu",
+    }
+}
+
 fn models_dir() -> PathBuf {
     data_dir().join("sprecher")
 }
@@ -74,7 +83,7 @@ pub fn ensure_models(mut progress: impl FnMut(f32)) -> Result<()> {
 pub fn diarize(audio: &[f32], speakers: Option<u32>, progress: impl FnMut(f32)) -> Result<Vec<Turn>> {
     let segmentation = path_cstring(segmentation_model())?;
     let embedding = path_cstring(embedding_model())?;
-    let provider = CString::new("cpu").unwrap();
+    let provider = CString::new(crate::diarize::provider()).unwrap();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as i32;
 
     let config = sys::SherpaOnnxOfflineSpeakerDiarizationConfig {

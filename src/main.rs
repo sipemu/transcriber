@@ -5,6 +5,7 @@ mod diarize;
 mod doc;
 mod download;
 mod export;
+mod gpu;
 mod live;
 mod llm;
 mod pipeline;
@@ -197,6 +198,8 @@ enum Event {
     AiStatus(String, String),
     Summary(String, Result<String>),
     Translated(String, Result<doc::Translation>),
+    GpuInstall(f32),
+    GpuInstalled(Result<()>),
     /// A segment transcribed while recording, for the live transcript with this id.
     LiveSegment(String, transcribe::Segment),
     /// The decoded audio of the transcript with this id, for playing it.
@@ -305,6 +308,9 @@ struct Transcriber {
     show_translation: bool,
     /// The next transcription writes English (Whisper's own translation).
     translate_next: bool,
+    gpu_speakers: bool,
+    /// Progress of downloading the GPU libraries.
+    gpu_install: Option<f32>,
     /// When the open transcript last changed, to save it a moment later.
     changed_at: Instant,
 }
@@ -321,7 +327,7 @@ impl Default for Transcriber {
             .or_else(|| MODELS.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
         let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
-        let (saved_llm, saved_key) = (saved.llm, saved.api_key.clone());
+        let (saved_llm, saved_key, saved_gpu) = (saved.llm, saved.api_key.clone(), saved.gpu_speakers);
         Transcriber {
             model,
             language,
@@ -354,6 +360,8 @@ impl Default for Transcriber {
             ai_status: None,
             show_translation: true,
             translate_next: false,
+            gpu_speakers: saved_gpu,
+            gpu_install: None,
             changed_at: Instant::now(),
             recording: None,
             levels: VecDeque::new(),
@@ -388,6 +396,7 @@ impl Transcriber {
             appearance: appearance_name(self.appearance).into(),
             llm: self.llm,
             api_key: self.api_key.clone(),
+            gpu_speakers: self.gpu_speakers,
         }
     }
 
@@ -484,6 +493,19 @@ impl Transcriber {
                             self.voices = voices::load();
                         }
                         Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                    }
+                }
+                Event::GpuInstall(f) => self.gpu_install = Some(f),
+                Event::GpuInstalled(result) => {
+                    self.gpu_install = None;
+                    match result {
+                        Ok(()) => {
+                            ui.toast("GPU-Bibliotheken geladen; wirkt beim nächsten Start");
+                        }
+                        Err(e) => {
+                            self.gpu_speakers = false;
+                            self.error = Some(format!("GPU-Bibliotheken: {e:#}"));
+                        }
                     }
                 }
                 Event::AiStatus(id, status) => {
@@ -763,6 +785,7 @@ impl Transcriber {
             }
         });
         let mut appearance_changed = false;
+        let mut gpu_download = false;
         ui.dialog("settings").title("Einstellungen").children(|ui| {
             ui.column().w(440).gap(16).children(|ui| {
                 ui.field("Modell")
@@ -790,6 +813,27 @@ impl Transcriber {
                 ui.field("Sprachmodell für Zusammenfassung und Übersetzung").description(note).children(|ui| {
                     ui.select(&mut self.llm, &providers).w_fill();
                 });
+                let note = if gpu::active() {
+                    "Aktiv: Die Sprecher werden auf der Grafikkarte erkannt (CUDA).".to_string()
+                } else {
+                    format!(
+                        "Etwa 1,5× schneller. Lädt einmalig rund {:.1} GB NVIDIA-Bibliotheken ({:.1} GB auf der Platte); wirkt nach einem Neustart.",
+                        gpu::DOWNLOAD_GB,
+                        gpu::DISK_GB
+                    )
+                };
+                ui.field("Sprechererkennung").description(note).children(|ui| {
+                    let switched = ui
+                        .switch(&mut self.gpu_speakers, "Auf der Grafikkarte (NVIDIA)")
+                        .disabled(self.gpu_install.is_some())
+                        .changed();
+                    if switched && self.gpu_speakers && !gpu::installed() {
+                        gpu_download = true;
+                    }
+                    if let Some(f) = self.gpu_install {
+                        ui.progress(f as f64).w_fill();
+                    }
+                });
                 if self.llm == llm::Provider::Claude {
                     ui.field("API-Key")
                         .description("Leer lassen, um ANTHROPIC_API_KEY zu verwenden. Wird in einstellungen.json gespeichert.")
@@ -799,6 +843,15 @@ impl Transcriber {
                 }
             });
         });
+        if gpu_download {
+            let notify = self.notify(ui);
+            self.gpu_install = Some(0.0);
+            std::thread::spawn(move || {
+                let progress = notify.clone();
+                let result = gpu::install(|f| progress.send(Event::GpuInstall(f)));
+                notify.send(Event::GpuInstalled(result));
+            });
+        }
         if appearance_changed || !self.appearance_applied {
             ui.set_appearance(self.appearance);
             self.appearance_applied = true;
@@ -1939,6 +1992,7 @@ impl App for Transcriber {
 }
 
 fn main() -> Result<(), cpui::Error> {
+    gpu::relaunch_if_wanted(settings::load().gpu_speakers);
     // The app id matches the start menu entry, transcriber.desktop, so the desktop shows its icon.
     let mut options = Options::new("Transcriber").app_id("transcriber").size(1320, 860).min_size(1080, 600);
     if let Ok(icon) = cpui::Bitmap::from_png(include_bytes!("../assets/transcriber-64.png")) {

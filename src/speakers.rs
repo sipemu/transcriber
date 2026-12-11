@@ -35,7 +35,7 @@ pub fn embed_segments(
     mut progress: impl FnMut(f32),
 ) -> Result<Vec<Option<Vec<f32>>>> {
     let model = CString::new(model.to_str().context("Pfad ist kein UTF-8")?)?;
-    let provider = CString::new("cpu").unwrap();
+    let provider = CString::new(crate::diarize::provider()).unwrap();
     let config = sys::SherpaOnnxSpeakerEmbeddingExtractorConfig {
         model: model.as_ptr(),
         num_threads: 4,

@@ -56,6 +56,11 @@ To install it for your user, with a start menu entry and icon: `./install.sh`
 On first use, the app downloads the chosen Whisper model (from Hugging Face) and the speaker
 models (from the sherpa-onnx releases, about 35 MB).
 
+Speaker recognition can run on an NVIDIA graphics card (settings): the app then downloads
+sherpa-onnx's GPU build and NVIDIA's CUDA 11 libraries (about 1.5 GB, 2.7 GB unpacked) into
+its data folder and starts itself again with them. On an RTX 4060 that was about 1.5 times
+faster; sherpa-onnx gives the card one piece of audio at a time.
+
 ## Data
 
 Everything lives in `~/.local/share/transcriber/`:

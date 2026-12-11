@@ -26,6 +26,8 @@ pub struct Settings {
     pub llm: crate::llm::Provider,
     /// The Anthropic API key, kept in this file; empty means `ANTHROPIC_API_KEY`.
     pub api_key: String,
+    /// Run the speaker recognition on the graphics card (see `gpu.rs`).
+    pub gpu_speakers: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +43,7 @@ impl Default for Settings {
             appearance: "system".into(),
             llm: crate::llm::Provider::Local,
             api_key: String::new(),
+            gpu_speakers: false,
         }
     }
 }
