@@ -302,6 +302,22 @@ impl Doc {
         time
     }
 
+    /// Adds a speaker the recognition missed and gives the paragraph's segments to them.
+    pub fn new_speaker(&mut self, segments: std::ops::Range<usize>) {
+        let speaker = self.names.len();
+        self.names.push(format!("Sprecher {}", speaker + 1));
+        if self.recognized.len() < self.names.len() {
+            self.recognized.resize(self.names.len(), None);
+        }
+        // The other segments' probabilities do not know the new speaker; one more, unlikely.
+        for s in &mut self.segments {
+            if !s.probabilities.is_empty() {
+                s.probabilities.push(0.0);
+            }
+        }
+        self.reassign(segments, speaker);
+    }
+
     /// Gives the paragraph's segments to `speaker`; a choice by hand counts as certain.
     pub fn reassign(&mut self, segments: std::ops::Range<usize>, speaker: usize) {
         self.dirty = true;
@@ -694,6 +710,15 @@ mod tests {
         assert_eq!(d.embeddings.len(), 2);
         assert_eq!(d.segments[0].speaker, Some(0));
         assert_eq!(d.text_of(&d.paragraphs()[0]), "Hallo zusammen!");
+    }
+
+    #[test]
+    fn adds_a_missed_speaker() {
+        let mut d = doc();
+        d.new_speaker(2..3);
+        assert_eq!(d.names, ["Anna", "Ben", "Sprecher 3"]);
+        assert_eq!(d.segments[2].speaker, Some(2));
+        assert!(d.dirty);
     }
 
     #[test]

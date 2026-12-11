@@ -1329,6 +1329,7 @@ impl Transcriber {
         let mut ai_action: Option<Ai> = None;
         let mut close_summary = false;
         let mut clicked_word: Option<WordClick> = None;
+        let mut add_speaker: Option<std::ops::Range<usize>> = None;
         let mut redo: Option<(std::ops::Range<usize>, Model)> = None;
         let redoing = self.redoing;
         let downloaded: Vec<Model> = transcribe::models().into_iter().filter(Model::is_downloaded).collect();
@@ -1536,6 +1537,10 @@ impl Transcriber {
                                             reassign = Some((p.segments.clone(), j));
                                         }
                                     }
+                                    ui.menu_separator();
+                                    if ui.menu_item("Neuer Sprecher").icon(IconName::UserPlus).clicked() {
+                                        add_speaker = Some(p.segments.clone());
+                                    }
                                 });
                                 certainty(ui, doc, p, sp);
                                 let others = doc.overlaps(p);
@@ -1620,6 +1625,12 @@ impl Transcriber {
         }
         self.scroll_to = scroll_to;
 
+        if let Some(range) = add_speaker {
+            if let Some(doc) = self.doc.as_mut() {
+                doc.new_speaker(range);
+                ui.toast("Neuer Sprecher angelegt; oben umbenennen");
+            }
+        }
         if let Some((range, model)) = redo {
             self.retranscribe(ui, range, model);
         }
