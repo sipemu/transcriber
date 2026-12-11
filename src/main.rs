@@ -1004,21 +1004,51 @@ impl Transcriber {
         let busy = self.busy.is_some();
         let mut open: Option<String> = None;
         let mut delete: Option<String> = None;
-        let mut current = self.doc.as_ref().map(|d| d.id.clone()).unwrap_or_default();
-        ui.column().w(260).h_fill().p(16).gap(6).bg_muted().children(|ui| {
-            ui.text("Verlauf").font_weight(FontWeight::SEMIBOLD);
+        let current = self.doc.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+        let today = chrono::Local::now().date_naive();
+        let theme = ui.theme();
+        ui.column().w(270).h_fill().p(12).gap(6).bg_muted().children(|ui| {
+            ui.row().px(8).pt(4).children(|ui| {
+                ui.text("Verlauf").font_weight(FontWeight::SEMIBOLD);
+            });
             if self.history.is_empty() {
-                ui.text("Fertige Transkripte erscheinen hier.").muted().text_sm();
+                ui.row().px(8).children(|ui| {
+                    ui.text("Fertige Transkripte erscheinen hier.").muted().text_sm();
+                });
             }
             ui.scroll().fill().gap(2).children(|ui| {
+                let mut group = "";
                 for entry in &self.history {
+                    if entry.group(today) != group {
+                        group = entry.group(today);
+                        ui.row().px(8).pt(10).pb(2).children(|ui| {
+                            ui.text(group).muted().text_sm().font_weight(FontWeight::SEMIBOLD);
+                        });
+                    }
                     ui.key(&entry.id, |ui| {
-                        let item = ui
-                            .sidebar_item(&mut current, entry.id.clone(), &entry.title)
-                            .badge(clock(entry.duration))
-                            .disabled(busy)
-                            .response();
-                        if item.clicked() {
+                        let selected = entry.id == current;
+                        let card = ui.column().w_fill().px(8).py(8).gap(2).rounded_md();
+                        let card = if selected { card.bg(theme.background) } else { card };
+                        let card = card.hover(|s| s.bg(theme.background.alpha(0.6)));
+                        let (_, item) = card.children_with_response(|ui| {
+                            ui.text(&entry.title).font_weight(FontWeight::MEDIUM).truncate();
+                            // A recording's title is its date already.
+                            let mut meta = match entry.created() {
+                                Some(c) if !entry.title.starts_with("Aufnahme ") => {
+                                    c.format(if group == "Heute" { "%H:%M · " } else { "%d.%m. %H:%M · " }).to_string()
+                                }
+                                _ => String::new(),
+                            };
+                            meta.push_str(&clock(entry.duration));
+                            if entry.speakers > 0 {
+                                let _ = write!(meta, " · {} Sprecher", entry.speakers);
+                            }
+                            ui.text(meta).muted().text_sm();
+                            if !entry.preview.is_empty() {
+                                ui.text(&entry.preview).muted().text_sm().line_clamp(2);
+                            }
+                        });
+                        if item.clicked() && !busy {
                             open = Some(entry.id.clone());
                         }
                         ui.context_menu(&item).children(|ui| {

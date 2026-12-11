@@ -291,6 +291,33 @@ pub struct Entry {
     pub title: String,
     pub duration: f32,
     pub speakers: usize,
+    /// The first words of the transcript.
+    pub preview: String,
+}
+
+impl Entry {
+    /// When the transcript was made, from its id.
+    pub fn created(&self) -> Option<chrono::NaiveDateTime> {
+        chrono::NaiveDateTime::parse_from_str(&self.id, "%Y-%m-%d-%H%M%S").ok()
+    }
+
+    /// "Heute", "Diese Woche" or "Älter", counted back from `today`.
+    pub fn group(&self, today: chrono::NaiveDate) -> &'static str {
+        match self.created().map(|c| (today - c.date()).num_days()) {
+            Some(0) => "Heute",
+            Some(1..=6) => "Diese Woche",
+            _ => "Älter",
+        }
+    }
+}
+
+/// The first `words` words of the transcript.
+fn preview(doc: &Doc, words: usize) -> String {
+    let text = doc.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+    let mut preview: Vec<&str> = text.split_whitespace().take(words + 1).collect();
+    let more = preview.len() > words;
+    preview.truncate(words);
+    preview.join(" ") + if more { " …" } else { "" }
 }
 
 fn history_dir() -> PathBuf {
@@ -300,8 +327,13 @@ fn history_dir() -> PathBuf {
 /// Saves the transcript and its entry in the history.
 pub fn save(doc: &Doc) -> anyhow::Result<()> {
     std::fs::create_dir_all(history_dir())?;
-    let entry =
-        Entry { id: doc.id.clone(), title: doc.title(), duration: doc.duration, speakers: doc.names.len() };
+    let entry = Entry {
+        id: doc.id.clone(),
+        title: doc.title(),
+        duration: doc.duration,
+        speakers: doc.names.len(),
+        preview: preview(doc, 16),
+    };
     std::fs::write(history_dir().join(format!("{}.json", doc.id)), serde_json::to_vec(doc)?)?;
     std::fs::write(history_dir().join(format!("{}.entry.json", doc.id)), serde_json::to_vec(&entry)?)?;
     Ok(())
@@ -359,6 +391,16 @@ mod tests {
             finished: true,
             ..Doc::default()
         }
+    }
+
+    #[test]
+    fn groups_the_history_by_age() {
+        let entry = |id: &str| Entry { id: id.into(), ..Entry::default() };
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        assert_eq!(entry("2026-12-11-080000").group(today), "Heute");
+        assert_eq!(entry("2026-12-07-080000").group(today), "Diese Woche");
+        assert_eq!(entry("2026-11-30-080000").group(today), "Älter");
+        assert_eq!(preview(&doc(), 2), "Hallo zusammen. …");
     }
 
     #[test]
