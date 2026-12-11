@@ -51,6 +51,29 @@ impl Player {
     }
 }
 
+/// A short two-note chime, rising for a start and falling for a stop, played in the
+/// background.
+pub fn chime(rising: bool) {
+    let (low, high) = (660.0f32, 880.0f32);
+    let notes = if rising { [low, high] } else { [high, low] };
+    let mut samples = Vec::new();
+    for frequency in notes {
+        let n = (RATE * 0.09) as usize;
+        samples.extend((0..n).map(|i| {
+            let t = i as f32 / RATE as f32;
+            // Faded in and out so that it does not click.
+            let fade = (i.min(n - i) as f32 / 400.0).min(1.0);
+            (t * frequency * std::f32::consts::TAU).sin() * 0.15 * fade
+        }));
+    }
+    std::thread::spawn(move || {
+        let player = Player::start(Arc::new(samples), 0.0);
+        while !player.finished() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop();

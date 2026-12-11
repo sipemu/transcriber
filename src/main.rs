@@ -8,6 +8,7 @@ mod export;
 mod gpu;
 mod live;
 mod llm;
+mod log;
 mod parakeet;
 mod pipeline;
 mod player;
@@ -345,6 +346,9 @@ struct Transcriber {
     /// The next transcription writes English (Whisper's own translation).
     translate_next: bool,
     gpu_speakers: bool,
+    sounds: bool,
+    /// The error last written to the log, to write each once.
+    logged_error: Option<String>,
     /// Progress of downloading the GPU libraries.
     gpu_install: Option<f32>,
     /// When the open transcript last changed, to save it a moment later.
@@ -364,7 +368,8 @@ impl Default for Transcriber {
             .or_else(|| all.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
         let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
-        let (saved_llm, saved_key, saved_gpu) = (saved.llm, saved.api_key.clone(), saved.gpu_speakers);
+        let (saved_llm, saved_key, saved_gpu, saved_sounds) =
+            (saved.llm, saved.api_key.clone(), saved.gpu_speakers, saved.sounds);
         Transcriber {
             model,
             language,
@@ -400,6 +405,8 @@ impl Default for Transcriber {
             show_translation: true,
             translate_next: false,
             gpu_speakers: saved_gpu,
+            sounds: saved_sounds,
+            logged_error: None,
             gpu_install: None,
             changed_at: Instant::now(),
             recording: None,
@@ -438,6 +445,7 @@ impl Transcriber {
             llm: self.llm,
             api_key: self.api_key.clone(),
             gpu_speakers: self.gpu_speakers,
+            sounds: self.sounds,
         }
     }
 
@@ -718,6 +726,10 @@ impl Transcriber {
         self.error = None;
         self.levels.clear();
         let recording = Recording::start(path.clone(), move |r| notify.send(Event::Recorded(r)));
+        log::line(format_args!("Aufnahme gestartet: {}", path.display()));
+        if self.sounds {
+            player::chime(true);
+        }
         // A live preview in the transcript area while recording.
         self.close_doc();
         let mut doc = Doc::new(path);
@@ -748,6 +760,10 @@ impl Transcriber {
     fn stop_recording(&mut self) {
         if let Some(recording) = self.recording.take() {
             recording.stop();
+            log::line("Aufnahme beendet");
+            if self.sounds {
+                player::chime(false);
+            }
         }
         if let Some(stop) = self.live_stop.take() {
             stop.store(true, Ordering::Relaxed);
@@ -763,6 +779,7 @@ impl Transcriber {
             ));
             return;
         }
+        log::line(format_args!("Transkription: {} mit {}", file.display(), self.model.name));
         let cancel = Arc::new(AtomicBool::new(false));
         let settings = Settings {
             model: self.model,
@@ -895,6 +912,14 @@ impl Transcriber {
                             let _ = std::process::Command::new("xdg-open").arg(&folder).spawn();
                         }
                     });
+                ui.switch(&mut self.sounds, "Ton bei Start und Stopp der Aufnahme");
+                ui.row().gap(8).items_center().children(|ui| {
+                    if ui.button("Debug-Protokoll öffnen").icon(IconName::Text).outline().small().clicked() {
+                        log::line("Protokoll geöffnet");
+                        let _ = std::process::Command::new("xdg-open").arg(log::path()).spawn();
+                    }
+                    ui.text(log::path().display()).muted().text_sm();
+                });
                 ui.switch(&mut self.skip_silence, "Stille überspringen")
                     .disabled(self.busy.is_some())
                     .tooltip("Pausen vorher herausschneiden: schneller, weniger erfundener Text");
@@ -2111,6 +2136,10 @@ impl App for Transcriber {
         }
         self.handle_events(ui);
         self.save_settings();
+        if self.error.is_some() && self.error != self.logged_error {
+            log::line(format_args!("Fehler: {}", self.error.as_deref().unwrap_or_default()));
+            self.logged_error = self.error.clone();
+        }
         if let Some(path) = self.open_at_start.take() {
             self.enqueue(ui, [path]);
         }
@@ -2150,6 +2179,7 @@ impl App for Transcriber {
 
 fn main() -> Result<(), cpui::Error> {
     gpu::relaunch_if_wanted(settings::load().gpu_speakers);
+    log::catch_panics();
     // A second launch hands its arguments to the running app and ends.
     let instance = match cpui_desktop::SingleInstance::acquire("io.github.sipemu.transcriber") {
         Ok(cpui_desktop::Acquired::Held(instance)) => Some(instance),

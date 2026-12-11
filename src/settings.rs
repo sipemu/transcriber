@@ -28,6 +28,8 @@ pub struct Settings {
     pub api_key: String,
     /// Run the speaker recognition on the graphics card (see `gpu.rs`).
     pub gpu_speakers: bool,
+    /// A chime when a recording starts and stops.
+    pub sounds: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             llm: crate::llm::Provider::Local,
             api_key: String::new(),
             gpu_speakers: false,
+            sounds: true,
         }
     }
 }
