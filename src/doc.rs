@@ -163,6 +163,23 @@ impl Doc {
         self.dirty = true;
     }
 
+    /// Puts `new` in place of the segments in `range`, as after transcribing them again. The
+    /// new segments keep the speaker of the old ones.
+    pub fn replace_segments(&mut self, range: std::ops::Range<usize>, mut new: Vec<Segment>) {
+        let Some(old) = self.segments.get(range.clone()) else { return };
+        let speaker = old.first().and_then(|s| s.speaker);
+        for s in &mut new {
+            s.speaker = speaker;
+        }
+        let count = new.len();
+        self.segments.splice(range.clone(), new);
+        if self.embeddings.len() >= range.end {
+            self.embeddings.splice(range, std::iter::repeat_n(None, count));
+        }
+        self.translation = None;
+        self.dirty = true;
+    }
+
     /// The paragraph that contains `time`, by index.
     pub fn paragraph_at(paragraphs: &[Paragraph], time: f32) -> Option<usize> {
         paragraphs.iter().rposition(|p| p.start <= time)
@@ -666,6 +683,17 @@ mod tests {
         assert!(d.export_marked("txt", true).contains("Hallo [zusammen.?]"));
         assert!(d.export_marked("md", true).contains("Hallo ==zusammen.=="));
         assert!(d.export_marked("txt", false).contains("Hallo zusammen."));
+    }
+
+    #[test]
+    fn replaces_segments_and_keeps_the_speaker() {
+        let mut d = doc();
+        let new = vec![Segment { start: 0.0, end: 4.0, text: "Hallo zusammen!".into(), ..Segment::default() }];
+        d.replace_segments(0..2, new);
+        assert_eq!(d.segments.len(), 2);
+        assert_eq!(d.embeddings.len(), 2);
+        assert_eq!(d.segments[0].speaker, Some(0));
+        assert_eq!(d.text_of(&d.paragraphs()[0]), "Hallo zusammen!");
     }
 
     #[test]

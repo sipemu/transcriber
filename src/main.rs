@@ -235,6 +235,8 @@ enum Event {
     AiStatus(String, String),
     Summary(String, Result<String>),
     Translated(String, Result<doc::Translation>),
+    /// New segments for a stretch of the transcript with this id, with the segments they replace.
+    Retranscribed(String, std::ops::Range<usize>, Result<Vec<transcribe::Segment>>),
     /// Suggestions for the word being corrected: segment, word, suggestions.
     Alternatives(usize, usize, Result<Vec<String>>),
     DictationRecorded(Result<PathBuf>),
@@ -348,6 +350,8 @@ struct Transcriber {
     /// The stretch around the word being corrected, to hear it again.
     replay: Option<(f32, f32)>,
     correction: Option<Correction>,
+    /// The paragraph being transcribed again, by its first segment.
+    redoing: Option<usize>,
     /// The details being edited, saved when the dialog is confirmed.
     details: Option<doc::Details>,
     /// Whether the summary shows in full.
@@ -430,6 +434,7 @@ impl Default for Transcriber {
             stop_at: None,
             replay: None,
             correction: None,
+            redoing: None,
             details: None,
             summary_open: true,
             live_stop: None,
@@ -632,6 +637,21 @@ impl Transcriber {
                             self.voices = voices::load();
                         }
                         Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                    }
+                }
+                Event::Retranscribed(id, range, result) => {
+                    self.redoing = None;
+                    match result {
+                        Ok(new) if !new.is_empty() => {
+                            if let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) {
+                                doc.replace_segments(range, new);
+                                ui.toast("Stelle neu transkribiert");
+                            }
+                        }
+                        Ok(_) => {
+                            ui.toast("Keine Sprache erkannt; die Stelle bleibt, wie sie war");
+                        }
+                        Err(e) => self.error = Some(format!("Neu transkribieren: {e:#}")),
                     }
                 }
                 Event::Alternatives(segment, word, result) => {
@@ -1309,6 +1329,9 @@ impl Transcriber {
         let mut ai_action: Option<Ai> = None;
         let mut close_summary = false;
         let mut clicked_word: Option<WordClick> = None;
+        let mut redo: Option<(std::ops::Range<usize>, Model)> = None;
+        let redoing = self.redoing;
+        let downloaded: Vec<Model> = transcribe::models().into_iter().filter(Model::is_downloaded).collect();
         let mut open_details = false;
         let summary_open = &mut self.summary_open;
         let paused_at = self.paused_at;
@@ -1523,6 +1546,25 @@ impl Transcriber {
                                 }
                             }
                             ui.spacer();
+                            if redoing == Some(p.segments.start) {
+                                ui.spinner();
+                            } else if doc.finished && !editing_this && redoing.is_none() {
+                                let again = ui
+                                    .button("")
+                                    .icon(IconName::Refresh)
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Neu transkribieren")
+                                    .response();
+                                ui.dropdown_menu(&again).children(|ui| {
+                                    ui.menu_label("Neu transkribieren mit");
+                                    for model in &downloaded {
+                                        if ui.menu_item(model.name).clicked() {
+                                            redo = Some((p.segments.clone(), *model));
+                                        }
+                                    }
+                                });
+                            }
                             if doc.finished && !editing_this {
                                 let edit = ui.button("").icon(IconName::Edit).ghost().small().tooltip("Text bearbeiten");
                                 if edit.clicked() {
@@ -1578,6 +1620,9 @@ impl Transcriber {
         }
         self.scroll_to = scroll_to;
 
+        if let Some((range, model)) = redo {
+            self.retranscribe(ui, range, model);
+        }
         if open_details {
             self.details = self.doc.as_ref().map(|d| d.details.clone());
             ui.open_dialog("details");
@@ -1741,6 +1786,50 @@ impl Transcriber {
         self.play(ui, (click.start - 0.6).max(0.0));
         self.stop_at = Some(click.end + 0.6);
         self.replay = Some(((click.start - 0.6).max(0.0), click.end + 0.6));
+    }
+
+    /// Transcribes the segments in `range` again with `model`, from the audio with a little
+    /// margin, and puts the result in their place.
+    fn retranscribe(&mut self, ui: &Ui<'_>, range: std::ops::Range<usize>, model: Model) {
+        let Some(doc) = &self.doc else { return };
+        let (Some(first), Some(last)) = (doc.segments.get(range.start), doc.segments.get(range.end - 1)) else { return };
+        let (from, to) = ((first.start - 0.3).max(0.0), last.end + 0.3);
+        let (audio, source, id) = (doc.audio.clone(), doc.source.clone(), doc.id.clone());
+        let (engine, notify) = (self.engine.clone(), self.notify(ui));
+        let decode = Decode {
+            language: (self.language != "auto").then_some(self.language),
+            vocabulary: self.terms(),
+            skip_silence: false,
+            translate: false,
+        };
+        log::line(format_args!("Neu transkribieren {from:.1}–{to:.1} s mit {}", model.name));
+        self.redoing = Some(range.start);
+        std::thread::spawn(move || {
+            let result = (|| {
+                let audio = match audio {
+                    Some(a) => a,
+                    None => Arc::new(transcribe::load_audio(&source)?),
+                };
+                let (a, b) = ((from * 16_000.0) as usize, ((to * 16_000.0) as usize).min(audio.len()));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let callbacks = transcribe::Callbacks {
+                    loading_model: Box::new(|| {}),
+                    progress: Box::new(|_| {}),
+                    segment: Box::new(|_| {}),
+                };
+                let mut segments = engine.transcribe(&audio[a..b.max(a)], model, &decode, &cancel, callbacks)?;
+                for s in &mut segments {
+                    s.start += from;
+                    s.end += from;
+                    for w in &mut s.words {
+                        w.start += from;
+                        w.end += from;
+                    }
+                }
+                Ok(segments)
+            })();
+            notify.send(Event::Retranscribed(id, range, result));
+        });
     }
 
     /// Name, place, occasion, keywords and notes of the open transcript.
