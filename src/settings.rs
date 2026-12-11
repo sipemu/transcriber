@@ -30,6 +30,8 @@ pub struct Settings {
     pub gpu_speakers: bool,
     /// A chime when a recording starts and stops.
     pub sounds: bool,
+    /// A shell command that rewrites dictated text (text on its input, result on its output).
+    pub dictation_hook: String,
 }
 
 impl Default for Settings {
@@ -47,6 +49,7 @@ impl Default for Settings {
             api_key: String::new(),
             gpu_speakers: false,
             sounds: true,
+            dictation_hook: String::new(),
         }
     }
 }

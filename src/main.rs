@@ -10,6 +10,7 @@ mod live;
 mod llm;
 mod log;
 mod parakeet;
+mod paste;
 mod pipeline;
 mod player;
 mod recorder;
@@ -186,6 +187,7 @@ const TEXT_WIDTH: f32 = 760.0;
 #[derive(Debug, PartialEq)]
 enum Remote {
     ToggleRecording,
+    ToggleDictation,
     Show,
     Open(PathBuf),
 }
@@ -195,6 +197,7 @@ fn remote_commands(args: &[std::ffi::OsString], cwd: &Path) -> Vec<Remote> {
     args.iter()
         .map(|arg| match arg.to_str() {
             Some("--toggle-recording") => Remote::ToggleRecording,
+            Some("--toggle-dictation") => Remote::ToggleDictation,
             Some("--show") => Remote::Show,
             _ => Remote::Open(cwd.join(arg)),
         })
@@ -227,6 +230,8 @@ enum Event {
     AiStatus(String, String),
     Summary(String, Result<String>),
     Translated(String, Result<doc::Translation>),
+    DictationRecorded(Result<PathBuf>),
+    Dictated(Result<String>),
     GpuInstall(f32),
     GpuInstalled(Result<()>),
     /// A segment transcribed while recording, for the live transcript with this id.
@@ -347,6 +352,11 @@ struct Transcriber {
     translate_next: bool,
     gpu_speakers: bool,
     sounds: bool,
+    dictation_hook: String,
+    /// The dictation being spoken.
+    dictation: Option<Recording>,
+    /// Whether dictated speech is being transcribed.
+    dictating: bool,
     /// The error last written to the log, to write each once.
     logged_error: Option<String>,
     /// Progress of downloading the GPU libraries.
@@ -368,8 +378,8 @@ impl Default for Transcriber {
             .or_else(|| all.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
         let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
-        let (saved_llm, saved_key, saved_gpu, saved_sounds) =
-            (saved.llm, saved.api_key.clone(), saved.gpu_speakers, saved.sounds);
+        let (saved_llm, saved_key, saved_gpu, saved_sounds, saved_hook) =
+            (saved.llm, saved.api_key.clone(), saved.gpu_speakers, saved.sounds, saved.dictation_hook.clone());
         Transcriber {
             model,
             language,
@@ -406,6 +416,9 @@ impl Default for Transcriber {
             translate_next: false,
             gpu_speakers: saved_gpu,
             sounds: saved_sounds,
+            dictation_hook: saved_hook,
+            dictation: None,
+            dictating: false,
             logged_error: None,
             gpu_install: None,
             changed_at: Instant::now(),
@@ -446,7 +459,57 @@ impl Transcriber {
             api_key: self.api_key.clone(),
             gpu_speakers: self.gpu_speakers,
             sounds: self.sounds,
+            dictation_hook: self.dictation_hook.clone(),
         }
+    }
+
+    /// Starts a dictation, or ends it and pastes its text into the window in front.
+    fn toggle_dictation(&mut self, ui: &Ui<'_>) {
+        if let Some(recording) = self.dictation.take() {
+            recording.stop();
+            if self.sounds {
+                player::chime(false);
+            }
+            return;
+        }
+        if self.dictating || self.recording.is_some() || !self.model.is_downloaded() {
+            return;
+        }
+        let path = std::env::temp_dir().join("transcriber-diktat.wav");
+        let notify = self.notify(ui);
+        self.dictation = Some(Recording::start(path, move |r| notify.send(Event::DictationRecorded(r))));
+        log::line("Diktat gestartet");
+        if self.sounds {
+            player::chime(true);
+        }
+    }
+
+    /// Transcribes the dictation, runs the rewrite command, and reports the text.
+    fn transcribe_dictation(&mut self, ui: &Ui<'_>, path: PathBuf) {
+        self.dictating = true;
+        let (engine, model, notify, hook) = (self.engine.clone(), self.model, self.notify(ui), self.dictation_hook.clone());
+        let decode = Decode {
+            language: (self.language != "auto").then_some(self.language),
+            vocabulary: self.terms(),
+            skip_silence: true,
+            translate: false,
+        };
+        std::thread::spawn(move || {
+            let result = (|| {
+                let audio = transcribe::load_audio(&path)?;
+                let _ = std::fs::remove_file(&path);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let callbacks = transcribe::Callbacks {
+                    loading_model: Box::new(|| {}),
+                    progress: Box::new(|_| {}),
+                    segment: Box::new(|_| {}),
+                };
+                let segments = engine.transcribe(&audio, model, &decode, &cancel, callbacks)?;
+                let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+                Ok(paste::rewrite(&hook, &text))
+            })();
+            notify.send(Event::Dictated(result));
+        });
     }
 
     /// Saves the settings when they changed since the last save.
@@ -542,6 +605,28 @@ impl Transcriber {
                             self.voices = voices::load();
                         }
                         Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                    }
+                }
+                Event::DictationRecorded(Ok(path)) => self.transcribe_dictation(ui, path),
+                Event::DictationRecorded(Err(e)) => self.error = Some(format!("Diktat: {e:#}")),
+                Event::Dictated(result) => {
+                    self.dictating = false;
+                    match result {
+                        Ok(text) if text.trim().is_empty() => {
+                            ui.toast("Diktat: nichts verstanden");
+                        }
+                        Ok(text) => {
+                            log::line(format_args!("Diktat: {} Zeichen", text.chars().count()));
+                            ui.copy_text(&text);
+                            // Pasted after the clipboard holds the text.
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(150));
+                                if let Err(e) = paste::ctrl_v() {
+                                    log::line(format_args!("Einfügen: {e:#}"));
+                                }
+                            });
+                        }
+                        Err(e) => self.error = Some(format!("Diktat: {e:#}")),
                     }
                 }
                 Event::GpuInstall(f) => self.gpu_install = Some(f),
@@ -913,6 +998,11 @@ impl Transcriber {
                         }
                     });
                 ui.switch(&mut self.sounds, "Ton bei Start und Stopp der Aufnahme");
+                ui.field("Diktieren")
+                    .description("Eine Taste für transcriber --toggle-dictation festlegen (KDE: Systemeinstellungen → Kurzbefehle → Befehl hinzufügen). Erster Druck: sprechen; zweiter: Text wird ins aktive Fenster eingefügt. Optional schreibt ein Befehl den Text vorher um, z. B. ein Skript, das Füllwörter entfernt.")
+                    .children(|ui| {
+                        ui.text_input(&mut self.dictation_hook).placeholder("Nachbearbeitung, z. B. ~/bin/aufraeumen.sh (optional)").w_fill();
+                    });
                 ui.row().gap(8).items_center().children(|ui| {
                     if ui.button("Debug-Protokoll öffnen").icon(IconName::Text).outline().small().clicked() {
                         log::line("Protokoll geöffnet");
@@ -1024,6 +1114,21 @@ impl Transcriber {
         if self.recording.is_some() {
             self.recording_view(ui);
             return;
+        }
+        if self.dictation.is_some() || self.dictating {
+            ui.request_repaint_after(Duration::from_millis(200));
+            let mut stop = false;
+            ui.row().w_fill().p(12).gap(10).items_center().rounded_md().bg_muted().children(|ui| {
+                ui.spinner();
+                ui.text(if self.dictating { "Diktat wird geschrieben…" } else { "Diktat läuft – nochmal die Diktiertaste drücken" });
+                ui.spacer();
+                if self.dictation.is_some() {
+                    stop = ui.button("Fertig").icon(IconName::Stop).outline().small().clicked();
+                }
+            });
+            if stop {
+                self.toggle_dictation(ui);
+            }
         }
         if let Some(paths) = ui.file_dialog_result("open").map(<[PathBuf]>::to_vec) {
             self.enqueue(ui, paths);
@@ -2113,7 +2218,9 @@ impl App for Transcriber {
         let mut any = false;
         for activation in instance.activations() {
             let commands = remote_commands(activation.args(), activation.cwd());
-            if commands.iter().any(|c| *c != Remote::ToggleRecording) || commands.is_empty() {
+            // Toggles work in the background; dictation pastes into the window in front.
+            let background = |c: &Remote| matches!(c, Remote::ToggleRecording | Remote::ToggleDictation);
+            if commands.iter().any(|c| !background(c)) || commands.is_empty() {
                 app.focus_window(cpui::Window::MAIN);
             }
             self.remote.extend(commands);
@@ -2131,6 +2238,7 @@ impl App for Transcriber {
                 Remote::ToggleRecording if self.recording.is_some() => self.stop_recording(),
                 Remote::ToggleRecording if self.busy.is_none() => self.start_recording(ui),
                 Remote::Open(path) if self.recording.is_none() => self.enqueue(ui, [path]),
+                Remote::ToggleDictation => self.toggle_dictation(ui),
                 _ => {}
             }
         }

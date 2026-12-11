@@ -55,6 +55,11 @@ starts or stops a recording, `transcriber --show` brings the window forward, and
 are queued for transcription. Bound to a key in the desktop's shortcut settings (KDE:
 System Settings → Shortcuts → Add Command), recording starts and stops from anywhere.
 
+Dictation: bind `transcriber --toggle-dictation` to a key. The first press starts listening,
+the second transcribes and pastes the text into the window in front, by Ctrl+V on a virtual
+keyboard (Linux uinput; the desktop session grants access to `/dev/uinput`). A command in the
+settings can rewrite the text first; it gets the text on its input and prints the result.
+
 To install it for your user, with a start menu entry and icon: `./install.sh`
 (`./install.sh --remove` undoes it; your data stays).
 
