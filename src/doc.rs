@@ -27,9 +27,15 @@ pub struct Doc {
     /// Per speaker, the learned voice it was recognized as and the similarity.
     pub recognized: Vec<Option<(String, f32)>>,
     pub finished: bool,
-    /// The decoded audio, loaded when first played.
+    /// The decoded audio, loaded when the transcript is finished or opened.
     #[serde(skip)]
     pub audio: Option<Arc<Vec<f32>>>,
+    /// The loudest sample in each of `PEAKS` equal stretches of the audio, for the waveform.
+    #[serde(skip)]
+    pub peaks: Vec<f32>,
+    /// Whether the audio is being decoded.
+    #[serde(skip)]
+    pub loading_audio: bool,
     /// Changed since it was last saved.
     #[serde(skip)]
     pub dirty: bool,
@@ -241,6 +247,15 @@ impl Doc {
         }
         out.trim_end().to_string() + "\n"
     }
+}
+
+/// How many stretches the waveform has; enough for a wide window.
+pub const PEAKS: usize = 2400;
+
+/// The loudest sample in each of `count` equal stretches of `audio`.
+pub fn peaks(audio: &[f32], count: usize) -> Vec<f32> {
+    let size = audio.len().div_ceil(count).max(1);
+    audio.chunks(size).map(|c| c.iter().fold(0.0f32, |m, s| m.max(s.abs()))).collect()
 }
 
 fn file_name(path: &Path) -> String {

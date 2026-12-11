@@ -178,6 +178,8 @@ struct Transcriber {
     focus_search: bool,
     /// A paragraph to scroll to in the next frame.
     scroll_to: Option<usize>,
+    /// Where the timeline is being dragged to, in seconds.
+    scrub: Option<f32>,
     /// When the open transcript last changed, to save it a moment later.
     changed_at: Instant,
 }
@@ -216,6 +218,7 @@ impl Default for Transcriber {
             hit: 0,
             focus_search: false,
             scroll_to: None,
+            scrub: None,
             changed_at: Instant::now(),
             recording: None,
             levels: VecDeque::new(),
@@ -291,10 +294,12 @@ impl Transcriber {
                     }
                 }
                 Event::AudioLoaded(id, result) => {
-                    let from = self.pending_play.take();
                     let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) else { continue };
+                    let from = self.pending_play.take();
+                    doc.loading_audio = false;
                     match result {
                         Ok(audio) => {
+                            doc.peaks = doc::peaks(&audio, doc::PEAKS);
                             doc.audio = Some(audio.clone());
                             if let Some(from) = from {
                                 self.player = Some(Player::start(audio, from));
@@ -347,6 +352,8 @@ impl Transcriber {
                     .collect();
                 doc.recognized = transcript.recognized;
                 doc.dirty = true;
+                self.load_audio(ui);
+                let Some(doc) = &mut self.doc else { return };
                 doc.finished = true;
                 self.notice = transcript
                     .speaker_error
@@ -672,6 +679,8 @@ impl Transcriber {
         let hit = &mut self.hit;
         let mut scroll_to = self.scroll_to.take();
         let loading_audio = self.pending_play.is_some();
+        let scrub = &mut self.scrub;
+        let mut seek: Option<f32> = None;
         ui.card().w_fill().fill().p(0).children(|ui| {
             ui.row().w_fill().px(20).py(14).gap(12).items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
@@ -766,6 +775,9 @@ impl Transcriber {
                 });
                 doc.dirty |= renamed;
             }
+            if doc.finished && !doc.segments.is_empty() {
+                seek = timeline(ui, doc, playing_at, scrub);
+            }
             ui.separator();
             if doc.segments.is_empty() {
                 ui.column().fill().items_center().justify_center().children(|ui| {
@@ -855,7 +867,6 @@ impl Transcriber {
                 ui.row().w_fill().px(20).py(10).gap(12).items_center().children(|ui| {
                     stop_playing = ui.button("Stopp").icon(IconName::Stop).outline().small().clicked();
                     ui.text(format_args!("{} / {}", clock(at), clock(doc.duration))).mono().text_sm();
-                    ui.progress((at / doc.duration.max(1.0)) as f64).w_fill();
                 });
             }
         });
@@ -880,7 +891,7 @@ impl Transcriber {
                 }
             }
         }
-        if let Some(from) = play_from {
+        if let Some(from) = play_from.or(seek) {
             self.play(ui, from);
         }
         if stop_playing {
@@ -944,14 +955,24 @@ impl Transcriber {
         match &doc.audio {
             Some(audio) => self.player = Some(Player::start(audio.clone(), from)),
             None => {
-                let (notify, source, id) = (self.notify(ui), doc.source.clone(), doc.id.clone());
                 self.pending_play = Some(from);
-                std::thread::spawn(move || {
-                    let audio = transcribe::load_audio(&source).map(Arc::new);
-                    notify.send(Event::AudioLoaded(id, audio));
-                });
+                self.load_audio(ui);
             }
         }
+    }
+
+    /// Decodes the open transcript's audio in the background, for the waveform and playback.
+    fn load_audio(&mut self, ui: &Ui<'_>) {
+        let notify = self.notify(ui);
+        let Some(doc) = self.doc.as_mut().filter(|d| d.audio.is_none() && !d.loading_audio) else {
+            return;
+        };
+        doc.loading_audio = true;
+        let (source, id) = (doc.source.clone(), doc.id.clone());
+        std::thread::spawn(move || {
+            let audio = transcribe::load_audio(&source).map(Arc::new);
+            notify.send(Event::AudioLoaded(id, audio));
+        });
     }
 
     /// Saves the open transcript if it changed, then closes it.
@@ -1009,7 +1030,10 @@ impl Transcriber {
         if let Some(id) = open.filter(|id| self.doc.as_ref().is_none_or(|d| &d.id != id)) {
             self.close_doc();
             match doc::load(&id) {
-                Ok(doc) => self.doc = Some(doc),
+                Ok(doc) => {
+                    self.doc = Some(doc);
+                    self.load_audio(ui);
+                }
                 Err(e) => self.error = Some(format!("Verlauf laden: {e:#}")),
             }
         }
@@ -1024,6 +1048,79 @@ impl Transcriber {
             }
         }
     }
+}
+
+/// Height of the waveform and of the speaker lane below it.
+const WAVE_HEIGHT: f32 = 36.0;
+const LANE_HEIGHT: f32 = 10.0;
+
+/// The waveform with the speakers beneath it and the playhead. A click or a drag moves the
+/// playhead; returns where to play from once the button is let go.
+fn timeline(ui: &mut Ui<'_>, doc: &Doc, playing: Option<f32>, scrub: &mut Option<f32>) -> Option<f32> {
+    let duration = doc.duration.max(1.0);
+    let mut seek = None;
+    ui.column().w_fill().px(20).pb(12).children(|ui| {
+        let height = WAVE_HEIGHT + 4.0 + LANE_HEIGHT;
+        let head = scrub.or(playing);
+        let response = ui
+            .canvas(cpui::Sizing::FILL, height)
+            .paint(|p| {
+                let (w, _) = p.size();
+                if w < 2.0 {
+                    return;
+                }
+                let theme = p.theme();
+                let (accent, quiet, foreground) =
+                    (theme.accent, theme.muted_foreground.alpha(0.45), theme.foreground);
+                let x_of = |t: f32| (t / duration).clamp(0.0, 1.0) * w;
+                // Waveform: one bar per two pixels, the loudest stretch under it.
+                let bars = (w / 2.0) as usize;
+                if !doc.peaks.is_empty() && bars > 0 {
+                    let loudest = doc.peaks.iter().copied().fold(1e-6f32, f32::max);
+                    for b in 0..bars {
+                        let from = b * doc.peaks.len() / bars;
+                        let to = ((b + 1) * doc.peaks.len() / bars).max(from + 1).min(doc.peaks.len());
+                        let peak = doc.peaks[from..to].iter().copied().fold(0.0f32, f32::max) / loudest;
+                        let h = (peak.sqrt() * WAVE_HEIGHT).max(1.0);
+                        let x = b as f32 * 2.0;
+                        let played = head.is_some_and(|t| x < x_of(t));
+                        p.rect(Rect::new(x, (WAVE_HEIGHT - h) / 2.0, 1.4, h), if played { accent } else { quiet });
+                    }
+                } else {
+                    p.rect(Rect::new(0.0, WAVE_HEIGHT / 2.0 - 0.5, w, 1.0), quiet);
+                }
+                // Speakers, and a thin strip for whoever talks at the same time.
+                let lane = WAVE_HEIGHT + 4.0;
+                for s in &doc.segments {
+                    let (x0, x1) = (x_of(s.start), x_of(s.end).max(x_of(s.start) + 1.0));
+                    if let Some(sp) = s.speaker {
+                        p.rect(Rect::new(x0, lane, x1 - x0, LANE_HEIGHT - 3.0), speaker_color(sp));
+                    }
+                    if let Some(o) = s.overlap {
+                        p.rect(Rect::new(x0, lane + LANE_HEIGHT - 2.0, x1 - x0, 2.0), speaker_color(o));
+                    }
+                }
+                if let Some(t) = head {
+                    p.rect(Rect::new(x_of(t) - 1.0, 0.0, 2.0, height), foreground);
+                }
+            });
+        let rect = response.rect();
+        let input = ui.input();
+        let at = input.pointer.map(|(x, _)| ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0) * duration);
+        if response.pressed() {
+            *scrub = at;
+        } else if scrub.is_some() {
+            if input.down {
+                *scrub = at.or(*scrub);
+            } else {
+                seek = scrub.take();
+            }
+        }
+        if scrub.is_some() {
+            ui.request_repaint();
+        }
+    });
+    seek
 }
 
 /// A paragraph's text, words Whisper was unsure of shaded and search hits marked.
@@ -1393,6 +1490,10 @@ mod finished_tests {
         });
         app.search = "frankreich".into();
         app.appearance_applied = true;
+        let doc = app.doc.as_mut().unwrap();
+        doc.duration = 90.0;
+        doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
+        app.scrub = Some(30.0);
         let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();
         let theme = if std::env::var("TRANSCRIBER_DARK").is_ok() { cpui::Theme::dark() } else { cpui::Theme::light() };
         let mut ctx = cpui::Context::new(theme);
