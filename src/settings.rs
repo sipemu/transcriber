@@ -14,6 +14,8 @@ pub struct Settings {
     pub speakers: Speakers,
     pub vocabulary: String,
     pub skip_silence: bool,
+    /// "system", "light" or "dark".
+    pub appearance: String,
 }
 
 impl Default for Settings {
@@ -24,6 +26,7 @@ impl Default for Settings {
             speakers: Speakers::Auto,
             vocabulary: String::new(),
             skip_silence: true,
+            appearance: "system".into(),
         }
     }
 }

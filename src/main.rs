@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use cpui::{App, Color, FileDialog, FontWeight, IconName, Options, Rect, Shortcut, Ui, Waker};
+use cpui::{App, Appearance, Color, FileDialog, FontWeight, IconName, Options, Rect, Shortcut, Ui, Waker};
 
 use doc::{Doc, Paragraph};
 use player::Player;
@@ -41,6 +41,20 @@ const LANGUAGES: [(&str, &str); 6] = [
     ("it", "Italienisch"),
 ];
 
+const APPEARANCES: [(Appearance, &str); 3] = [
+    (Appearance::System, "Wie das System"),
+    (Appearance::Light, "Hell"),
+    (Appearance::Dark, "Dunkel"),
+];
+
+fn appearance_name(appearance: Appearance) -> &'static str {
+    match appearance {
+        Appearance::Light => "light",
+        Appearance::Dark => "dark",
+        _ => "system",
+    }
+}
+
 const SPEAKER_MODES: [(Speakers, &str); 7] = [
     (Speakers::Auto, "Automatisch"),
     (Speakers::Count(2), "2 Personen"),
@@ -50,6 +64,9 @@ const SPEAKER_MODES: [(Speakers, &str); 7] = [
     (Speakers::Count(6), "6 Personen"),
     (Speakers::Off, "Aus"),
 ];
+
+/// The widest a paragraph's text gets, about 80 characters.
+const TEXT_WIDTH: f32 = 760.0;
 
 /// Words Whisper gave a lower probability are shaded.
 const UNSURE_WORD: f32 = 0.4;
@@ -124,6 +141,9 @@ struct Transcriber {
     /// Names and terms given to Whisper as context.
     vocabulary: String,
     skip_silence: bool,
+    appearance: Appearance,
+    /// Whether the appearance was handed to the window yet.
+    appearance_applied: bool,
     recording: Option<Recording>,
     levels: VecDeque<f32>,
     level_sampled: Instant,
@@ -180,6 +200,12 @@ impl Default for Transcriber {
             speakers: saved.speakers,
             vocabulary: saved.vocabulary.clone(),
             skip_silence: saved.skip_silence,
+            appearance: APPEARANCES
+                .iter()
+                .map(|a| a.0)
+                .find(|&a| appearance_name(a) == saved.appearance)
+                .unwrap_or(Appearance::System),
+            appearance_applied: false,
             saved,
             history: doc::history(),
             player: None,
@@ -219,6 +245,7 @@ impl Transcriber {
             speakers: self.speakers,
             vocabulary: self.vocabulary.clone(),
             skip_silence: self.skip_silence,
+            appearance: appearance_name(self.appearance).into(),
         }
     }
 
@@ -427,10 +454,6 @@ impl Transcriber {
             ui.title("Transcriber");
             ui.spacer();
             ui.column().gap(4).children(|ui| {
-                ui.text("Modell").muted().text_sm();
-                ui.select(&mut self.model, &models).w(290).disabled(locked);
-            });
-            ui.column().gap(4).children(|ui| {
                 ui.text("Sprache").muted().text_sm();
                 ui.select(&mut self.language, &LANGUAGES).w(150).disabled(self.busy.is_some());
             });
@@ -441,7 +464,30 @@ impl Transcriber {
                     .disabled(self.busy.is_some())
                     .tooltip("Personenzahl vorgeben, wenn bekannt: das trennt deutlich besser");
             });
+            if ui.button("").icon(IconName::Settings).outline().tooltip("Einstellungen").clicked() {
+                ui.open_dialog("settings");
+            }
         });
+        let mut appearance_changed = false;
+        ui.dialog("settings").title("Einstellungen").children(|ui| {
+            ui.column().w(440).gap(16).children(|ui| {
+                ui.field("Modell")
+                    .description("Größere Modelle sind genauer und langsamer; ↓ wird beim ersten Mal geladen.")
+                    .children(|ui| {
+                        ui.select(&mut self.model, &models).w_fill().disabled(locked);
+                    });
+                ui.switch(&mut self.skip_silence, "Stille überspringen")
+                    .disabled(self.busy.is_some())
+                    .tooltip("Pausen vorher herausschneiden: schneller, weniger erfundener Text");
+                ui.field("Darstellung").children(|ui| {
+                    appearance_changed = ui.select(&mut self.appearance, &APPEARANCES).w_fill().changed();
+                });
+            });
+        });
+        if appearance_changed || !self.appearance_applied {
+            ui.set_appearance(self.appearance);
+            self.appearance_applied = true;
+        }
     }
 
     fn model_notice(&mut self, ui: &mut Ui<'_>) {
@@ -529,9 +575,6 @@ impl Transcriber {
                     .w_fill()
                     .disabled(busy)
                     .tooltip("Whisper schreibt diese Wörter dann eher richtig");
-                ui.switch(&mut self.skip_silence, "Stille überspringen")
-                    .disabled(busy)
-                    .tooltip("Pausen vorher herausschneiden: schneller, weniger erfundener Text");
             });
         });
         if let Some(path) = ui.file_dialog_result("open").and_then(|p| p.first()).cloned() {
@@ -736,7 +779,7 @@ impl Transcriber {
             let list = list.show(|ui, row| {
                 let p = &paragraphs[row];
                 let editing_this = editing.as_ref().is_some_and(|(first, _)| *first == p.segments.start);
-                let line = ui.row().w_fill().px(20).py(10).gap(16).items_start();
+                let line = ui.row().w_fill().px(20).py(12).gap(16).items_start();
                 let line = if playing == Some(row) { line.bg_muted() } else { line };
                 line.children(|ui| {
                     ui.column().w(72).children(|ui| {
@@ -751,7 +794,8 @@ impl Transcriber {
                             play_from = Some(p.start);
                         }
                     });
-                    ui.column().w_fill().gap(4).children(|ui| {
+                    // About 80 characters a line read best.
+                    ui.column().w_fill().max_w(TEXT_WIDTH).gap(4).children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             if let Some(sp) = p.speaker {
                                 speaker_dot(ui, sp);
@@ -1010,6 +1054,7 @@ fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str
             }
         }
     })
+    .line_height(26)
     .selectable();
 }
 
@@ -1347,8 +1392,10 @@ mod finished_tests {
             ..Doc::default()
         });
         app.search = "frankreich".into();
+        app.appearance_applied = true;
         let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();
-        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let theme = if std::env::var("TRANSCRIBER_DARK").is_ok() { cpui::Theme::dark() } else { cpui::Theme::light() };
+        let mut ctx = cpui::Context::new(theme);
         for _ in 0..3 {
             ctx.frame(&mut target, &mut app);
         }
