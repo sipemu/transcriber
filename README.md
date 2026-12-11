@@ -50,6 +50,9 @@ there, and Cargo 1.100's build-directory layout no longer creates that directory
 `cargo build` after `cargo clean` fails. The binary finds the libraries next to itself
 (`rpath $ORIGIN`); test binaries need `LD_LIBRARY_PATH=target/release`.
 
+To install it for your user, with a start menu entry and icon: `./install.sh`
+(`./install.sh --remove` undoes it; your data stays).
+
 On first use, the app downloads the chosen Whisper model (from Hugging Face) and the speaker
 models (from the sherpa-onnx releases, about 35 MB).
 

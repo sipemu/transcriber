@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#6D28D9"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <!-- Microphone -->
+  <rect x="58" y="52" width="48" height="84" rx="24" fill="#fff"/>
+  <path d="M42 114 a40 40 0 0 0 80 0" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+  <line x1="82" y1="154" x2="82" y2="182" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+  <line x1="60" y1="190" x2="104" y2="190" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+  <!-- Lines of text in the speaker colors -->
+  <rect x="138" y="70" width="78" height="16" rx="8" fill="#FBBF24"/>
+  <rect x="138" y="104" width="60" height="16" rx="8" fill="#34D399"/>
+  <rect x="138" y="138" width="78" height="16" rx="8" fill="#F9A8D4"/>
+  <rect x="138" y="172" width="44" height="16" rx="8" fill="#fff" fill-opacity="0.85"/>
+</svg>

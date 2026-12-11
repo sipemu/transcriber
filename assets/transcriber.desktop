@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Transcriber
+GenericName=Transkription
+Comment=Aufnehmen, transkribieren und Sprecher trennen, alles lokal
+Exec=@BIN@ %f
+Icon=transcriber
+Terminal=false
+Categories=AudioVideo;Audio;
+MimeType=audio/x-wav;audio/wav;audio/mpeg;audio/mp4;audio/ogg;audio/flac;audio/webm;video/mp4;video/webm;
+StartupWMClass=transcriber

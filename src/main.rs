@@ -1639,7 +1639,11 @@ impl App for Transcriber {
 }
 
 fn main() -> Result<(), cpui::Error> {
-    let options = Options::new("Transcriber").size(1320, 860).min_size(1080, 600);
+    // The app id matches the start menu entry, transcriber.desktop, so the desktop shows its icon.
+    let mut options = Options::new("Transcriber").app_id("transcriber").size(1320, 860).min_size(1080, 600);
+    if let Ok(icon) = cpui::Bitmap::from_png(include_bytes!("../assets/transcriber-64.png")) {
+        options = options.icon(icon);
+    }
     cpui::run(options, Transcriber::default())
 }
 
