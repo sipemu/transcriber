@@ -189,6 +189,8 @@ struct Transcriber {
     scrub: Option<f32>,
     /// Ends the live transcription of the recording.
     live_stop: Option<Arc<AtomicBool>>,
+    /// Files waiting to be transcribed after the current one.
+    queue: VecDeque<PathBuf>,
     /// When the open transcript last changed, to save it a moment later.
     changed_at: Instant,
 }
@@ -231,6 +233,7 @@ impl Default for Transcriber {
             scroll_to: None,
             scrub: None,
             live_stop: None,
+            queue: VecDeque::new(),
             changed_at: Instant::now(),
             recording: None,
             levels: VecDeque::new(),
@@ -412,6 +415,25 @@ impl Transcriber {
     }
 
     fn finish(&mut self, ui: &mut Ui<'_>, result: Result<Transcript>) {
+        self.finish_one(ui, result);
+        if self.busy.is_none() {
+            if let Some(next) = self.queue.pop_front() {
+                self.start_transcription(ui, next);
+            }
+        }
+    }
+
+    /// Transcribes `files` one after the other, starting now unless something runs.
+    fn enqueue(&mut self, ui: &Ui<'_>, files: impl IntoIterator<Item = PathBuf>) {
+        self.queue.extend(files);
+        if self.busy.is_none() && self.recording.is_none() {
+            if let Some(next) = self.queue.pop_front() {
+                self.start_transcription(ui, next);
+            }
+        }
+    }
+
+    fn finish_one(&mut self, ui: &mut Ui<'_>, result: Result<Transcript>) {
         let busy = self.busy.take();
         let Some(doc) = &mut self.doc else { return };
         match result {
@@ -672,16 +694,17 @@ impl Transcriber {
                     .icon(IconName::FileAudio)
                     .outline()
                     .large()
-                    .disabled(self.busy.is_some() || self.recording.is_some());
+                    .disabled(self.recording.is_some())
+                    .tooltip("Mehrere Dateien werden nacheinander transkribiert");
                 if open.clicked() {
-                    let dialog = FileDialog::open_file().filter("Audio und Video", &AUDIO_EXTENSIONS);
+                    let dialog = FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS);
                     ui.show_file_dialog("open", dialog);
                 }
             });
             self.vocabulary(ui, busy);
         });
-        if let Some(path) = ui.file_dialog_result("open").and_then(|p| p.first()).cloned() {
-            self.start_transcription(ui, path);
+        if let Some(paths) = ui.file_dialog_result("open").map(<[PathBuf]>::to_vec) {
+            self.enqueue(ui, paths);
         }
 
         if let Some(busy) = &self.busy {
@@ -689,6 +712,7 @@ impl Transcriber {
             let elapsed = busy.started.elapsed().as_secs_f32();
             let remaining = busy.remaining();
             let mut cancelled = false;
+            let mut clear_queue = false;
             ui.card().w_fill().p(16).gap(10).children(|ui| {
                 ui.row().w_fill().gap(12).items_center().children(|ui| {
                     ui.spinner();
@@ -709,9 +733,24 @@ impl Transcriber {
                 if let Some(m) = busy.matching {
                     progress_line(ui, "Abgleich", m, None);
                 }
+                if !self.queue.is_empty() {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let names: Vec<String> = self.queue.iter().map(|p| file_name(p)).collect();
+                        let n = self.queue.len();
+                        let label = if n == 1 { "Danach noch 1 Datei".to_string() } else { format!("Danach noch {n} Dateien") };
+                        ui.text(label).muted().text_sm().tooltip(names.join("\n"));
+                        ui.spacer();
+                        if ui.button("Warteschlange leeren").ghost().small().clicked() {
+                            clear_queue = true;
+                        }
+                    });
+                }
             });
             if cancelled {
                 busy.cancel.store(true, Ordering::Relaxed);
+            }
+            if clear_queue || cancelled {
+                self.queue.clear();
             }
         }
 
@@ -1557,11 +1596,9 @@ impl App for Transcriber {
         if let Some(path) = self.open_at_start.take() {
             self.start_transcription(ui, path);
         }
-        let dropped = ui.dropped_files().first().cloned();
-        if let Some(path) = dropped {
-            if self.busy.is_none() && self.recording.is_none() {
-                self.start_transcription(ui, path);
-            }
+        let dropped = ui.dropped_files().to_vec();
+        if !dropped.is_empty() && self.recording.is_none() {
+            self.enqueue(ui, dropped);
         }
         self.voices_dialog(ui);
         ui.row().fill().items_stretch().children(|ui| {
@@ -1774,6 +1811,49 @@ mod live_tests {
             std::fs::write(path, ppm).unwrap();
         }
         app.recording.take().unwrap().stop();
+    }
+
+    /// Queues two files through the real UI offscreen, in a data folder of its own that shares
+    /// the models, and checks both land in the history; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn transcribes_a_queue() {
+        let real = download::data_dir();
+        let dir = std::env::temp_dir().join("transcriber-queue-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for sub in ["models", "sprecher"] {
+            std::os::unix::fs::symlink(real.join(sub), dir.join(sub)).unwrap();
+        }
+        // SAFETY: no other thread reads the environment yet.
+        unsafe { std::env::set_var("TRANSCRIBER_DATA", &dir) };
+        let files: Vec<PathBuf> =
+            std::env::var("TRANSCRIBER_FILES").unwrap().split(',').map(PathBuf::from).collect();
+        let mut app = Transcriber { open_at_start: None, appearance_applied: true, ..Transcriber::default() };
+        app.speakers = Speakers::Off;
+        let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        struct Enqueue(Transcriber, Vec<PathBuf>);
+        impl App for Enqueue {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let files = std::mem::take(&mut self.1);
+                if !files.is_empty() {
+                    self.0.enqueue(ui, files);
+                }
+                self.0.ui(ui);
+            }
+        }
+        let mut app = Enqueue(app, files.clone());
+        for _ in 0..240 {
+            ctx.frame(&mut target, &mut app);
+            if app.0.busy.is_none() && app.0.queue.is_empty() && app.0.history.len() == files.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let titles: Vec<String> = app.0.history.iter().map(|e| e.title.clone()).collect();
+        println!("history: {titles:?}, error {:?}", app.0.error);
+        assert_eq!(titles.len(), files.len());
     }
 
     /// Transcribes `TRANSCRIBER_SAMPLE` through the real UI offscreen and prints the progress

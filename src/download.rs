@@ -5,7 +5,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+/// Where models, recordings, voices, history and settings live; `TRANSCRIBER_DATA` moves it,
+/// as tests do to keep out of the real history.
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TRANSCRIBER_DATA") {
+        return PathBuf::from(dir);
+    }
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("transcriber")
 }
 
