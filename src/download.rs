@@ -16,6 +16,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The SHA256 of a file as lowercase hex, as Hugging Face, GitHub and PyPI list it.
+#[cfg(test)]
 pub fn file_sha256(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
