@@ -108,6 +108,28 @@ impl Doc {
         words.filter(|&(_, _, start)| start <= time).last().map(|(i, j, _)| (i, j))
     }
 
+    /// Replaces word `word` of segment `segment` by `text`, keeping punctuation that followed
+    /// it; a word set by hand counts as certain.
+    pub fn correct_word(&mut self, segment: usize, word: usize, text: &str) {
+        let Some(s) = self.segments.get_mut(segment) else { return };
+        let Some(w) = s.words.get_mut(word) else { return };
+        let core = w.text.trim_end_matches(['.', ',', '?', '!', ':', ';']);
+        let punctuation = w.text[core.len()..].to_string();
+        let text = text.trim();
+        w.text = if text.ends_with(['.', ',', '?', '!', ':', ';']) { text.to_string() } else { format!("{text}{punctuation}") };
+        w.probability = 1.0;
+        let mut joined = String::new();
+        for w in &s.words {
+            if !joined.is_empty() && !w.text.starts_with(['.', ',', '?', '!', ':', ';']) {
+                joined.push(' ');
+            }
+            joined.push_str(&w.text);
+        }
+        s.text = joined;
+        self.translation = None;
+        self.dirty = true;
+    }
+
     /// The paragraph that contains `time`, by index.
     pub fn paragraph_at(paragraphs: &[Paragraph], time: f32) -> Option<usize> {
         paragraphs.iter().rposition(|p| p.start <= time)
@@ -486,6 +508,17 @@ mod tests {
         assert_eq!(entry("2026-12-07-080000").group(today), "Diese Woche");
         assert_eq!(entry("2026-11-30-080000").group(today), "Älter");
         assert_eq!(preview(&doc(), 2), "Hallo zusammen. …");
+    }
+
+    #[test]
+    fn corrects_a_word_and_keeps_its_punctuation() {
+        let word = |text: &str| crate::transcribe::Word { start: 0.0, end: 0.3, text: text.into(), probability: 0.2 };
+        let mut d = doc();
+        d.segments[0].words = vec![word("Hallo"), word("Kubanetes.")];
+        d.correct_word(0, 1, "Kubernetes");
+        assert_eq!(d.segments[0].text, "Hallo Kubernetes.");
+        assert_eq!(d.segments[0].words[1].probability, 1.0);
+        assert!(d.dirty);
     }
 
     #[test]

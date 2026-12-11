@@ -230,6 +230,8 @@ enum Event {
     AiStatus(String, String),
     Summary(String, Result<String>),
     Translated(String, Result<doc::Translation>),
+    /// Suggestions for the word being corrected: segment, word, suggestions.
+    Alternatives(usize, usize, Result<Vec<String>>),
     DictationRecorded(Result<PathBuf>),
     Dictated(Result<String>),
     GpuInstall(f32),
@@ -336,6 +338,11 @@ struct Transcriber {
     scrub: Option<f32>,
     /// Where playback was paused, in seconds.
     paused_at: Option<f32>,
+    /// Where playback stops by itself, as after playing one word.
+    stop_at: Option<f32>,
+    /// The stretch around the word being corrected, to hear it again.
+    replay: Option<(f32, f32)>,
+    correction: Option<Correction>,
     /// Whether the summary shows in full.
     summary_open: bool,
     /// Ends the live transcription of the recording.
@@ -406,6 +413,9 @@ impl Default for Transcriber {
             scroll_to: None,
             scrub: None,
             paused_at: None,
+            stop_at: None,
+            replay: None,
+            correction: None,
             summary_open: true,
             live_stop: None,
             queue: VecDeque::new(),
@@ -605,6 +615,22 @@ impl Transcriber {
                             self.voices = voices::load();
                         }
                         Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                    }
+                }
+                Event::Alternatives(segment, word, result) => {
+                    if let Some(c) = self.correction.as_mut().filter(|c| c.segment == segment && c.word == word) {
+                        c.loading = false;
+                        match result {
+                            Ok(found) => {
+                                for a in found {
+                                    let known = c.alternatives.iter().any(|x| x.eq_ignore_ascii_case(&a));
+                                    if !known && !a.eq_ignore_ascii_case(c.original.trim_end_matches(['.', ',', '?', '!', ':', ';'])) {
+                                        c.alternatives.push(a);
+                                    }
+                                }
+                            }
+                            Err(e) => log::line(format_args!("Vorschläge: {e:#}")),
+                        }
                     }
                 }
                 Event::DictationRecorded(Ok(path)) => self.transcribe_dictation(ui, path),
@@ -1263,6 +1289,7 @@ impl Transcriber {
         let show_translation = &mut self.show_translation;
         let mut ai_action: Option<Ai> = None;
         let mut close_summary = false;
+        let mut clicked_word: Option<WordClick> = None;
         let summary_open = &mut self.summary_open;
         let paused_at = self.paused_at;
         let mut playback: Option<Playback> = None;
@@ -1496,8 +1523,10 @@ impl Transcriber {
                                         ui.text(text).line_height(26).selectable();
                                     }
                                     None => {
-                                        if let Some(at) = paragraph_text(ui, doc, p, &query, now) {
-                                            play_from = Some(at);
+                                        match paragraph_text(ui, doc, p, &query, now) {
+                                            Some(click) if click.unsure && doc.finished => clicked_word = Some(click),
+                                            Some(click) => play_from = Some(click.start),
+                                            None => {}
                                         }
                                     }
                                 }
@@ -1521,6 +1550,10 @@ impl Transcriber {
         }
         self.scroll_to = scroll_to;
 
+        if let Some(click) = clicked_word {
+            self.open_correction(ui, click);
+        }
+        self.correction_dialog(ui);
         match ai_action {
             Some(Ai::Summarize) => self.summarize(ui),
             Some(Ai::Translate(language)) => self.translate(ui, language),
@@ -1571,6 +1604,7 @@ impl Transcriber {
         }
         if let Some(from) = play_from.or(seek) {
             self.paused_at = None;
+            self.stop_at = None;
             self.play(ui, from);
         }
         if let Some((from, into)) = merge {
@@ -1629,6 +1663,115 @@ impl Transcriber {
         }
         if close {
             self.close_doc();
+        }
+    }
+
+    /// Opens the correction of an uncertain word: plays it, and looks for suggestions in the
+    /// list of terms and from the language model.
+    fn open_correction(&mut self, ui: &mut Ui<'_>, click: WordClick) {
+        let Some(doc) = &self.doc else { return };
+        let Some(segment) = doc.segments.get(click.segment) else { return };
+        let Some(word) = segment.words.get(click.word) else { return };
+        let original = word.text.clone();
+        let context = segment.text.clone();
+        let terms = self.terms();
+        let alternatives = llm::similar_terms(&original, &terms);
+        let (notify, backend, id) = (self.notify(ui), self.backend(), (click.segment, click.word));
+        let question = format!(
+            "Satz: {}\nFraglich: »{}«\nFachbegriffe: {}",
+            context,
+            original,
+            if terms.trim().is_empty() { "keine" } else { terms.as_str() }
+        );
+        std::thread::spawn(move || {
+            let answer = backend.ask(llm::ALTERNATIVES_PROMPT, &question, |_| {});
+            let found = answer.map(|a| {
+                a.lines()
+                    .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim().trim_matches(['»', '«', '"']).to_string())
+                    .filter(|l| !l.is_empty() && l.split_whitespace().count() <= 4)
+                    .take(4)
+                    .collect()
+            });
+            notify.send(Event::Alternatives(id.0, id.1, found));
+        });
+        self.correction = Some(Correction {
+            segment: click.segment,
+            word: click.word,
+            original,
+            context,
+            alternatives,
+            loading: true,
+            custom: String::new(),
+        });
+        ui.open_dialog("correct");
+        // Plays the word with a little before and after.
+        self.play(ui, (click.start - 0.6).max(0.0));
+        self.stop_at = Some(click.end + 0.6);
+        self.replay = Some(((click.start - 0.6).max(0.0), click.end + 0.6));
+    }
+
+    /// The dialog that offers the suggestions for an uncertain word.
+    fn correction_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(c) = &mut self.correction else { return };
+        let mut chosen: Option<String> = None;
+        let mut replay = false;
+        ui.dialog("correct").title("Wort korrigieren").children(|ui| {
+            ui.column().w(460).gap(12).children(|ui| {
+                ui.rich_text::<()>(|t| {
+                    for (i, word) in c.context.split(' ').enumerate() {
+                        if i > 0 {
+                            t.text(" ");
+                        }
+                        if word == c.original {
+                            t.bold(word);
+                        } else {
+                            t.text(word);
+                        }
+                    }
+                })
+                .muted();
+                replay = ui.button("Stelle anhören").icon(IconName::Play).outline().small().clicked();
+                ui.text("Vorschläge").font_weight(FontWeight::SEMIBOLD).text_sm();
+                ui.flow().w_fill().gap(8).children(|ui| {
+                    for a in &c.alternatives {
+                        if ui.button(a).outline().clicked() {
+                            chosen = Some(a.clone());
+                        }
+                    }
+                    if c.loading {
+                        ui.spinner();
+                        ui.text("Sprachmodell sucht…").muted().text_sm();
+                    } else if c.alternatives.is_empty() {
+                        ui.text("Keine Vorschläge gefunden").muted().text_sm();
+                    }
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    let input = ui.text_input(&mut c.custom).placeholder("Eigene Korrektur").w_fill().response();
+                    let ok = ui.button("Übernehmen").primary().disabled(c.custom.trim().is_empty()).clicked();
+                    if (ok || input.submitted()) && !c.custom.trim().is_empty() {
+                        chosen = Some(c.custom.clone());
+                    }
+                });
+                if ui.button("Wort ist richtig").ghost().small().clicked() {
+                    chosen = Some(c.original.clone());
+                }
+            });
+        });
+        let (segment, word) = (c.segment, c.word);
+        if replay {
+            if let Some((from, to)) = self.replay {
+                self.play(ui, from);
+                self.stop_at = Some(to);
+            }
+        }
+        if let Some(text) = chosen {
+            if let Some(doc) = self.doc.as_mut() {
+                doc.correct_word(segment, word, &text);
+            }
+            self.correction = None;
+            ui.close_dialog("correct");
+        } else if ui.dialog_dismissed("correct") {
+            self.correction = None;
         }
     }
 
@@ -2011,7 +2154,7 @@ fn timeline(ui: &mut Ui<'_>, doc: &Doc, playing: Option<f32>, scrub: &mut Option
 /// A paragraph's text, words Whisper was unsure of shaded and search hits marked. While the
 /// paragraph plays, `now` marks the word being spoken. A click on a word returns its time, to
 /// play from there.
-fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str, now: Option<f32>) -> Option<f32> {
+fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str, now: Option<f32>) -> Option<WordClick> {
     let foreground = ui.theme().foreground;
     let unsure = Color::hex(0xF59E0B).alpha(0.25);
     let found = Color::hex(0xFACC15).alpha(0.55);
@@ -2048,7 +2191,37 @@ fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str
     .selectable()
     .clicked_key()?;
     let segment = segments.get(clicked.0)?;
-    Some(segment.words.get(clicked.1).map_or(segment.start, |w| w.start))
+    let word = segment.words.get(clicked.1);
+    Some(WordClick {
+        segment: paragraph.segments.start + clicked.0,
+        word: clicked.1,
+        start: word.map_or(segment.start, |w| w.start),
+        end: word.map_or(segment.end, |w| w.end),
+        unsure: word.is_some_and(|w| w.probability < UNSURE_WORD),
+    })
+}
+
+/// A click on a word of the transcript.
+struct WordClick {
+    /// The segment, by its index in the transcript, and the word within it.
+    segment: usize,
+    word: usize,
+    start: f32,
+    end: f32,
+    /// Whisper was unsure of it: offer corrections instead of only playing.
+    unsure: bool,
+}
+
+/// An uncertain word being corrected, with the suggestions for it.
+struct Correction {
+    segment: usize,
+    word: usize,
+    original: String,
+    /// The sentence it stands in.
+    context: String,
+    alternatives: Vec<String>,
+    loading: bool,
+    custom: String,
 }
 
 /// A labelled progress bar, or `waiting` in its place while a step reports no progress yet.
@@ -2281,6 +2454,12 @@ impl App for Transcriber {
         if self.player.as_ref().is_some_and(Player::finished) {
             self.player = None;
         }
+        if let (Some(player), Some(stop)) = (&self.player, self.stop_at) {
+            if player.position() >= stop {
+                self.player = None;
+                self.stop_at = None;
+            }
+        }
         if self.player.is_some() {
             ui.request_repaint_after(Duration::from_millis(100));
         }
@@ -2456,6 +2635,17 @@ mod finished_tests {
         }
         doc.duration = 90.0;
         doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
+        if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("correct") {
+            app.correction = Some(Correction {
+                segment: 2,
+                word: 6,
+                original: "Buchhaltung".into(),
+                context: "Die kommen erst nächste Woche, die Buchhaltung ist noch nicht fertig.".into(),
+                alternatives: vec!["Buchhaltung".into(), "Haushaltung".into()],
+                loading: true,
+                custom: String::new(),
+            });
+        }
         if std::env::var("TRANSCRIBER_EMPTY").is_ok() {
             app.doc = None;
         }

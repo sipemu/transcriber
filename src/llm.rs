@@ -329,3 +329,68 @@ mod tests {
         println!("{summary}\n-- {:?}", started.elapsed());
     }
 }
+
+/// Instructions for suggesting what a misheard word may have been.
+pub const ALTERNATIVES_PROMPT: &str = "Im Satz aus einem Gesprächstranskript wurde das Wort in \
+»…« vermutlich falsch erkannt. Nenne bis zu vier Wörter oder Namen, die ähnlich klingen und in \
+den Satz passen, das wahrscheinlichste zuerst; berücksichtige die genannten Fachbegriffe. \
+Antworte nur mit den Wörtern, eines je Zeile, ohne Nummern oder Erklärungen.";
+
+/// The terms of a vocabulary list that are spelled much like `word`, closest first.
+pub fn similar_terms(word: &str, terms: &str) -> Vec<String> {
+    let word = word.trim_end_matches(['.', ',', '?', '!', ':', ';']).to_lowercase();
+    let mut close: Vec<(usize, String)> = terms
+        .split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| {
+            let d = edit_distance(&word, &t.to_lowercase());
+            // Within about a third of the letters.
+            (d * 3 <= word.chars().count().max(t.chars().count()) && d > 0).then(|| (d, t.to_string()))
+        })
+        .collect();
+    close.sort();
+    close.into_iter().map(|(_, t)| t).collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (row[j + 1] + 1).min(row[j] + 1).min(previous + usize::from(ca != *cb));
+            previous = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod similar_tests {
+    #[test]
+    fn finds_terms_spelled_alike() {
+        let terms = "Kubernetes, Müller, ISO 27001";
+        assert_eq!(super::similar_terms("Kubanetes.", terms), ["Kubernetes"]);
+        assert_eq!(super::similar_terms("Miller", terms), ["Müller"]);
+        assert!(super::similar_terms("Haus", terms).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod alternatives_tests {
+    use super::*;
+
+    /// Asks the local model for alternatives to a misheard word; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn suggests_alternatives_locally() {
+        let backend = Backend { provider: Provider::Local, api_key: String::new() };
+        let question = "Satz: Er ist seit 14 auf der ökologischen Liste.\nFraglich: »ökologischen«\nFachbegriffe: Ehrenamtsliste, DLV-Silber";
+        let answer = backend.ask(ALTERNATIVES_PROMPT, question, |_| {}).unwrap();
+        println!("{answer}");
+        assert!(!answer.trim().is_empty());
+    }
+}
