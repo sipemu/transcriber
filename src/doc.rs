@@ -26,6 +26,8 @@ pub struct Doc {
     pub embeddings: Vec<Option<Vec<f32>>>,
     /// Per speaker, the learned voice it was recognized as and the similarity.
     pub recognized: Vec<Option<(String, f32)>>,
+    /// Summary, decisions and tasks written by a language model, if asked for.
+    pub summary: Option<String>,
     pub finished: bool,
     /// The decoded audio, loaded when the transcript is finished or opened.
     #[serde(skip)]
@@ -330,6 +332,7 @@ fn title_of(source: &Path) -> String {
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     match chrono::NaiveDateTime::parse_from_str(stem.trim_start_matches("aufnahme-"), "%Y-%m-%d-%H%M%S") {
         Ok(t) if stem.starts_with("aufnahme-") => t.format("Aufnahme %d.%m.%Y %H:%M").to_string(),
+        _ if name.is_empty() => "Transkript".into(),
         _ => name,
     }
 }

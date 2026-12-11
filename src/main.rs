@@ -4,6 +4,7 @@
 mod diarize;
 mod doc;
 mod download;
+mod export;
 mod live;
 mod pipeline;
 mod player;
@@ -1079,13 +1080,20 @@ impl Transcriber {
             let dialog = FileDialog::save_file()
                 .file_name(name)
                 .filter("Text", &["txt"])
+                .filter("Word", &["docx"])
+                .filter("PDF", &["pdf"])
                 .filter("Markdown", &["md"])
                 .filter("Untertitel (SRT)", &["srt"]);
             ui.show_file_dialog("export", dialog);
         }
         if let Some(path) = ui.file_dialog_result("export").and_then(|p| p.first()).cloned() {
-            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
-            match std::fs::write(&path, doc.export(&extension.to_lowercase())) {
+            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("txt").to_lowercase();
+            let written = match extension.as_str() {
+                "docx" => export::docx(doc, &path),
+                "pdf" => export::pdf(doc, &path),
+                other => std::fs::write(&path, doc.export(other)).map_err(Into::into),
+            };
+            match written {
                 Ok(()) => {
                     ui.toast(format_args!("Gespeichert: {}", path.display()));
                 }
