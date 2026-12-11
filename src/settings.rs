@@ -12,7 +12,13 @@ pub struct Settings {
     pub model: String,
     pub language: String,
     pub speakers: Speakers,
+    /// The terms of a single list, before lists were kept; read once into `vocabularies`.
+    #[serde(skip_serializing)]
     pub vocabulary: String,
+    /// Named lists of names and terms, such as one per customer.
+    pub vocabularies: Vec<Vocabulary>,
+    /// The list in use, by index.
+    pub vocabulary_list: usize,
     pub skip_silence: bool,
     /// "system", "light" or "dark".
     pub appearance: String,
@@ -25,9 +31,30 @@ impl Default for Settings {
             language: "de".into(),
             speakers: Speakers::Auto,
             vocabulary: String::new(),
+            vocabularies: Vec::new(),
+            vocabulary_list: 0,
             skip_silence: true,
             appearance: "system".into(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Vocabulary {
+    pub name: String,
+    pub terms: String,
+}
+
+impl Settings {
+    /// At least one list, the old single list among them, and a valid selection.
+    fn normalized(mut self) -> Settings {
+        if self.vocabularies.is_empty() {
+            let terms = std::mem::take(&mut self.vocabulary);
+            self.vocabularies.push(Vocabulary { name: "Allgemein".into(), terms });
+        }
+        self.vocabulary_list = self.vocabulary_list.min(self.vocabularies.len() - 1);
+        self
     }
 }
 
@@ -39,8 +66,22 @@ fn path() -> std::path::PathBuf {
 pub fn load() -> Settings {
     std::fs::read_to_string(path())
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
         .unwrap_or_default()
+        .normalized()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_terms_of_the_single_list() {
+        let old: Settings = serde_json::from_str(r#"{"vocabulary": "Müller, ISO 27001"}"#).unwrap();
+        let s = old.normalized();
+        assert_eq!(s.vocabularies, [Vocabulary { name: "Allgemein".into(), terms: "Müller, ISO 27001".into() }]);
+        assert!(!serde_json::to_string(&s).unwrap().contains("\"vocabulary\""));
+    }
 }
 
 pub fn save(settings: &Settings) -> anyhow::Result<()> {

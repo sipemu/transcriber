@@ -142,7 +142,11 @@ struct Transcriber {
     language: &'static str,
     speakers: Speakers,
     /// Names and terms given to Whisper as context.
-    vocabulary: String,
+    vocabularies: Vec<settings::Vocabulary>,
+    /// The list of terms in use.
+    vocabulary_list: usize,
+    /// The name for a new list of terms.
+    new_list: String,
     skip_silence: bool,
     appearance: Appearance,
     /// Whether the appearance was handed to the window yet.
@@ -205,7 +209,9 @@ impl Default for Transcriber {
             model,
             language,
             speakers: saved.speakers,
-            vocabulary: saved.vocabulary.clone(),
+            vocabularies: saved.vocabularies.clone(),
+            vocabulary_list: saved.vocabulary_list,
+            new_list: String::new(),
             skip_silence: saved.skip_silence,
             appearance: APPEARANCES
                 .iter()
@@ -252,7 +258,9 @@ impl Transcriber {
             model: self.model.file.to_string(),
             language: self.language.to_string(),
             speakers: self.speakers,
-            vocabulary: self.vocabulary.clone(),
+            vocabulary: String::new(),
+            vocabularies: self.vocabularies.clone(),
+            vocabulary_list: self.vocabulary_list,
             skip_silence: self.skip_silence,
             appearance: appearance_name(self.appearance).into(),
         }
@@ -263,6 +271,60 @@ impl Transcriber {
         let current = self.settings();
         if current != self.saved && settings::save(&current).is_ok() {
             self.saved = current;
+        }
+    }
+
+    /// The terms of the list in use.
+    fn terms(&self) -> String {
+        self.vocabularies.get(self.vocabulary_list).map(|v| v.terms.clone()).unwrap_or_default()
+    }
+
+    /// The lists of terms: which one is in use, its terms, and new or deleted lists.
+    fn vocabulary(&mut self, ui: &mut Ui<'_>, busy: bool) {
+        let lists: Vec<(usize, String)> =
+            self.vocabularies.iter().enumerate().map(|(i, v)| (i, v.name.clone())).collect();
+        let mut add = false;
+        let mut delete = false;
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.select(&mut self.vocabulary_list, &lists)
+                .w(170)
+                .disabled(busy)
+                .tooltip("Liste der Fachbegriffe, z. B. je Kunde oder Gesprächsart");
+            if let Some(list) = self.vocabularies.get_mut(self.vocabulary_list) {
+                ui.text_input(&mut list.terms)
+                    .placeholder("Namen und Fachbegriffe, z. B. Müller, Kubernetes, ISO 27001")
+                    .w_fill()
+                    .disabled(busy)
+                    .tooltip("Whisper schreibt diese Wörter dann eher richtig");
+            }
+            let new = ui.button("").icon(IconName::Plus).ghost().disabled(busy).tooltip("Neue Liste").response();
+            ui.popover(&new).children(|ui| {
+                ui.column().w(240).gap(8).children(|ui| {
+                    ui.text("Neue Liste").font_weight(FontWeight::SEMIBOLD);
+                    let name = ui.text_input(&mut self.new_list).placeholder("Name, z. B. Kunde A").autofocus().response();
+                    let ok = ui.button("Anlegen").primary().small().disabled(self.new_list.trim().is_empty()).clicked();
+                    if (ok || name.submitted()) && !self.new_list.trim().is_empty() {
+                        add = true;
+                        ui.close_popover();
+                    }
+                });
+            });
+            delete = ui
+                .button("")
+                .icon(IconName::Trash)
+                .ghost()
+                .disabled(busy || self.vocabularies.len() < 2)
+                .tooltip("Diese Liste löschen")
+                .clicked();
+        });
+        if add {
+            let name = std::mem::take(&mut self.new_list).trim().to_string();
+            self.vocabularies.push(settings::Vocabulary { name, terms: String::new() });
+            self.vocabulary_list = self.vocabularies.len() - 1;
+        }
+        if delete && self.vocabularies.len() > 1 {
+            self.vocabularies.remove(self.vocabulary_list);
+            self.vocabulary_list = self.vocabulary_list.saturating_sub(1);
         }
     }
 
@@ -426,7 +488,7 @@ impl Transcriber {
                 (recording.shared(), self.engine.clone(), self.model, self.notify(ui));
             let decode = Decode {
                 language: (self.language != "auto").then_some(self.language),
-                vocabulary: self.vocabulary.clone(),
+                vocabulary: self.terms(),
                 skip_silence: false,
             };
             let thread_stop = stop.clone();
@@ -463,7 +525,7 @@ impl Transcriber {
             model: self.model,
             decode: Decode {
                 language: (self.language != "auto").then_some(self.language),
-                vocabulary: self.vocabulary.clone(),
+                vocabulary: self.terms(),
                 skip_silence: self.skip_silence,
             },
             speakers: self.speakers,
@@ -616,13 +678,7 @@ impl Transcriber {
                     ui.show_file_dialog("open", dialog);
                 }
             });
-            ui.row().w_fill().gap(16).items_center().children(|ui| {
-                ui.text_input(&mut self.vocabulary)
-                    .placeholder("Namen und Fachbegriffe, z. B. Müller, Kubernetes, ISO 27001")
-                    .w_fill()
-                    .disabled(busy)
-                    .tooltip("Whisper schreibt diese Wörter dann eher richtig");
-            });
+            self.vocabulary(ui, busy);
         });
         if let Some(path) = ui.file_dialog_result("open").and_then(|p| p.first()).cloned() {
             self.start_transcription(ui, path);
