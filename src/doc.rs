@@ -36,6 +36,9 @@ pub struct Doc {
     /// Whether the audio is being decoded.
     #[serde(skip)]
     pub loading_audio: bool,
+    /// A preview transcribed while recording, replaced when the recording ends.
+    #[serde(skip)]
+    pub live: bool,
     /// Changed since it was last saved.
     #[serde(skip)]
     pub dirty: bool,

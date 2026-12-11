@@ -1,10 +1,11 @@
 //! Microphone capture: records the default input device into a mono WAV file.
 //!
 //! cpal streams are not `Send` on every platform, so the stream lives on its own thread for the
-//! whole recording. The UI only holds a stop channel and the current input level.
+//! whole recording. The UI holds a stop channel and the state shared with the stream: level,
+//! pause, and the samples waiting for live transcription.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,10 +16,39 @@ use cpal::{FromSample, Sample, SampleFormat};
 
 type Writer = Arc<Mutex<Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>>>;
 
+/// State the audio stream and the UI share.
+#[derive(Default)]
+pub struct Shared {
+    /// Peak level of the last audio block, as f32 bits.
+    level: AtomicU32,
+    paused: AtomicBool,
+    /// Mono samples at the device rate, recorded since live transcription last took them.
+    live: Mutex<Vec<f32>>,
+    rate: AtomicU32,
+}
+
+impl Shared {
+    /// The mono samples recorded since the last call, and their sample rate.
+    pub fn take_live(&self) -> (Vec<f32>, u32) {
+        let samples = std::mem::take(&mut *self.live.lock().unwrap());
+        (samples, self.rate.load(Ordering::Relaxed))
+    }
+
+    /// Adds samples as if the microphone had recorded them.
+    #[cfg(test)]
+    pub fn push(&self, samples: &[f32], rate: u32) {
+        self.rate.store(rate, Ordering::Relaxed);
+        self.live.lock().unwrap().extend_from_slice(samples);
+    }
+}
+
 pub struct Recording {
     stop: Sender<()>,
-    level: Arc<AtomicU32>,
+    shared: Arc<Shared>,
     started: Instant,
+    /// Time spent paused, not counting a pause still going on.
+    paused_for: Duration,
+    paused_since: Option<Instant>,
 }
 
 impl Recording {
@@ -26,36 +56,60 @@ impl Recording {
     /// file, or with the error that stopped it.
     pub fn start(path: PathBuf, done: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Recording {
         let (stop, stopped) = channel();
-        let level = Arc::new(AtomicU32::new(0));
-        let level_in = level.clone();
+        let shared = Arc::new(Shared::default());
+        let stream_shared = shared.clone();
         std::thread::spawn(move || {
-            let result = record(&path, &level_in, || {
+            let result = record(&path, &stream_shared, || {
                 let _ = stopped.recv();
             });
             done(result.map(|()| compress(path)));
         });
-        Recording { stop, level, started: Instant::now() }
+        Recording { stop, shared, started: Instant::now(), paused_for: Duration::ZERO, paused_since: None }
     }
 
     pub fn stop(&self) {
         let _ = self.stop.send(());
     }
 
-    /// Peak level of the last audio block, 0.0 to 1.0.
-    pub fn level(&self) -> f32 {
-        f32::from_bits(self.level.load(Ordering::Relaxed))
+    pub fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
     }
 
+    /// Pauses or resumes; while paused, nothing is written.
+    pub fn set_paused(&mut self, paused: bool) {
+        match (paused, self.paused_since) {
+            (true, None) => self.paused_since = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.paused_for += since.elapsed();
+                self.paused_since = None;
+            }
+            _ => {}
+        }
+        self.shared.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused_since.is_some()
+    }
+
+    /// Peak level of the last audio block, 0.0 to 1.0.
+    pub fn level(&self) -> f32 {
+        if self.paused() { 0.0 } else { f32::from_bits(self.shared.level.load(Ordering::Relaxed)) }
+    }
+
+    /// The length of the recording so far, without pauses.
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        let pause = self.paused_since.map_or(Duration::ZERO, |s| s.elapsed());
+        self.started.elapsed().saturating_sub(self.paused_for + pause)
     }
 }
 
-fn record(path: &PathBuf, level: &Arc<AtomicU32>, wait: impl FnOnce()) -> Result<()> {
+fn record(path: &PathBuf, shared: &Arc<Shared>, wait: impl FnOnce()) -> Result<()> {
     let host = cpal::default_host();
     let device = host.default_input_device().context("Kein Mikrofon gefunden")?;
     let config = device.default_input_config().context("Mikrofon liefert kein Format")?;
     let channels = config.channels() as usize;
+    shared.rate.store(config.sample_rate(), Ordering::Relaxed);
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: config.sample_rate(),
@@ -70,7 +124,7 @@ fn record(path: &PathBuf, level: &Arc<AtomicU32>, wait: impl FnOnce()) -> Result
     let err_fn = |err| eprintln!("Audio-Fehler: {err}");
     let stream = match config.sample_format() {
         SampleFormat::I16 => {
-            let (w, l) = (writer.clone(), level.clone());
+            let (w, l) = (writer.clone(), shared.clone());
             device.build_input_stream(
                 config.into(),
                 move |data: &[i16], _: &_| write_block(data, channels, &w, &l),
@@ -79,7 +133,7 @@ fn record(path: &PathBuf, level: &Arc<AtomicU32>, wait: impl FnOnce()) -> Result
             )?
         }
         SampleFormat::I32 => {
-            let (w, l) = (writer.clone(), level.clone());
+            let (w, l) = (writer.clone(), shared.clone());
             device.build_input_stream(
                 config.into(),
                 move |data: &[i32], _: &_| write_block(data, channels, &w, &l),
@@ -88,7 +142,7 @@ fn record(path: &PathBuf, level: &Arc<AtomicU32>, wait: impl FnOnce()) -> Result
             )?
         }
         SampleFormat::F32 => {
-            let (w, l) = (writer.clone(), level.clone());
+            let (w, l) = (writer.clone(), shared.clone());
             device.build_input_stream(
                 config.into(),
                 move |data: &[f32], _: &_| write_block(data, channels, &w, &l),
@@ -101,7 +155,7 @@ fn record(path: &PathBuf, level: &Arc<AtomicU32>, wait: impl FnOnce()) -> Result
     stream.play()?;
     wait();
     drop(stream);
-    level.store(0, Ordering::Relaxed);
+    shared.level.store(0, Ordering::Relaxed);
     let writer = writer.lock().unwrap().take().context("Aufnahme bereits beendet")?;
     writer.finalize()?;
     Ok(())
@@ -126,22 +180,32 @@ fn compress(wav: PathBuf) -> PathBuf {
     }
 }
 
-/// Mixes interleaved frames down to mono, appends them and updates the peak level.
-fn write_block<T>(data: &[T], channels: usize, writer: &Writer, level: &AtomicU32)
+/// Mixes interleaved frames down to mono, appends them to the file and the live buffer and
+/// updates the peak level; while paused, drops them.
+fn write_block<T>(data: &[T], channels: usize, writer: &Writer, shared: &Shared)
 where
     T: Sample,
     f32: FromSample<T>,
 {
-    let mut peak = 0.0f32;
-    let Ok(mut guard) = writer.lock() else { return };
-    let Some(writer) = guard.as_mut() else { return };
-    for frame in data.chunks(channels) {
-        let sum: f32 = frame.iter().map(|&s| f32::from_sample(s)).sum();
-        let mono = sum / channels as f32;
-        peak = peak.max(mono.abs());
-        let _ = writer.write_sample((mono.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+    if shared.paused.load(Ordering::Relaxed) {
+        return;
     }
-    level.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
+    let mono: Vec<f32> = data
+        .chunks(channels)
+        .map(|frame| frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32)
+        .collect();
+    let peak = mono.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    if let Ok(mut guard) = writer.lock() {
+        if let Some(writer) = guard.as_mut() {
+            for &s in &mono {
+                let _ = writer.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+            }
+        }
+    }
+    if let Ok(mut live) = shared.live.lock() {
+        live.extend_from_slice(&mono);
+    }
+    shared.level.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
 }
 
 #[cfg(test)]

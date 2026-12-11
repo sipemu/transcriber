@@ -4,6 +4,7 @@
 mod diarize;
 mod doc;
 mod download;
+mod live;
 mod pipeline;
 mod player;
 mod recorder;
@@ -90,6 +91,8 @@ enum Event {
     Downloaded(Result<()>),
     VoiceRecorded(Result<PathBuf>),
     VoiceLearned(Result<Voice>),
+    /// A segment transcribed while recording, for the live transcript with this id.
+    LiveSegment(String, transcribe::Segment),
     /// The decoded audio of the transcript with this id, for playing it.
     AudioLoaded(String, Result<Arc<Vec<f32>>>),
 }
@@ -180,6 +183,8 @@ struct Transcriber {
     scroll_to: Option<usize>,
     /// Where the timeline is being dragged to, in seconds.
     scrub: Option<f32>,
+    /// Ends the live transcription of the recording.
+    live_stop: Option<Arc<AtomicBool>>,
     /// When the open transcript last changed, to save it a moment later.
     changed_at: Instant,
 }
@@ -219,6 +224,7 @@ impl Default for Transcriber {
             focus_search: false,
             scroll_to: None,
             scrub: None,
+            live_stop: None,
             changed_at: Instant::now(),
             recording: None,
             levels: VecDeque::new(),
@@ -291,6 +297,12 @@ impl Transcriber {
                             self.voices = voices::load();
                         }
                         Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                    }
+                }
+                Event::LiveSegment(id, segment) => {
+                    if let Some(doc) = self.doc.as_mut().filter(|d| d.id == id && d.live) {
+                        doc.duration = doc.duration.max(segment.end);
+                        doc.segments.push(segment);
                     }
                 }
                 Event::AudioLoaded(id, result) => {
@@ -401,7 +413,40 @@ impl Transcriber {
         let notify = self.notify(ui);
         self.error = None;
         self.levels.clear();
-        self.recording = Some(Recording::start(path, move |r| notify.send(Event::Recorded(r))));
+        let recording = Recording::start(path.clone(), move |r| notify.send(Event::Recorded(r)));
+        // A live preview in the transcript area while recording.
+        self.close_doc();
+        let mut doc = Doc::new(path);
+        doc.live = true;
+        let id = doc.id.clone();
+        self.doc = Some(doc);
+        if self.model.is_downloaded() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (shared, engine, model, notify) =
+                (recording.shared(), self.engine.clone(), self.model, self.notify(ui));
+            let decode = Decode {
+                language: (self.language != "auto").then_some(self.language),
+                vocabulary: self.vocabulary.clone(),
+                skip_silence: false,
+            };
+            let thread_stop = stop.clone();
+            std::thread::spawn(move || {
+                live::run(shared, thread_stop, engine, model, decode, |s| {
+                    notify.send(Event::LiveSegment(id.clone(), s))
+                });
+            });
+            self.live_stop = Some(stop);
+        }
+        self.recording = Some(recording);
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(recording) = self.recording.take() {
+            recording.stop();
+        }
+        if let Some(stop) = self.live_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 
     fn start_transcription(&mut self, ui: &Ui<'_>, file: PathBuf) {
@@ -534,19 +579,14 @@ impl Transcriber {
             ui.request_repaint_after(Duration::from_millis(60));
         }
         let busy = self.busy.is_some();
+        if self.recording.is_some() {
+            self.recording_view(ui);
+            return;
+        }
         ui.card().w_fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().gap(16).items_center().children(|ui| {
                 match &self.recording {
-                    Some(recording) => {
-                        let stop = ui.button("Stopp").icon(IconName::Stop).danger().large();
-                        if stop.clicked() {
-                            recording.stop();
-                            self.recording = None;
-                        } else {
-                            ui.text(clock(recording.elapsed().as_secs_f32())).mono().text_size(22);
-                            level_meter(ui, &self.levels);
-                        }
-                    }
+                    Some(_) => {}
                     None => {
                         let start = ui
                             .button("Aufnahme starten")
@@ -1093,6 +1133,47 @@ impl Transcriber {
     }
 }
 
+impl Transcriber {
+    /// The recording in progress: time, level, pause and stop.
+    fn recording_view(&mut self, ui: &mut Ui<'_>) {
+        let Some(recording) = &mut self.recording else { return };
+        let paused = recording.paused();
+        let elapsed = recording.elapsed().as_secs_f32();
+        let mut toggle = false;
+        let mut stop = false;
+        ui.card().w_fill().px(24).py(20).gap(14).children(|ui| {
+            ui.row().w_fill().gap(20).items_center().children(|ui| {
+                ui.column().gap(2).children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        let red = Color::hex(0xEF4444);
+                        ui.canvas(10, 10).paint(|p| {
+                            let color = if paused { p.theme().muted_foreground } else { red };
+                            p.rounded(Rect::new(0.0, 0.0, 10.0, 10.0), 5.0, color);
+                        });
+                        ui.text(if paused { "Pausiert" } else { "Aufnahme läuft" }).muted().text_sm();
+                    });
+                    ui.text(clock(elapsed)).mono().text_size(40).font_weight(FontWeight::SEMIBOLD);
+                });
+                ui.column().w_fill().children(|ui| {
+                    level_meter(ui, &self.levels, cpui::Sizing::FILL, 48.0);
+                });
+                let (label, icon) = if paused { ("Fortsetzen", IconName::Play) } else { ("Pause", IconName::Pause) };
+                toggle = ui.button(label).icon(icon).outline().large().clicked();
+                stop = ui.button("Stopp").icon(IconName::Stop).danger().large().clicked();
+            });
+            ui.text("Der Text erscheint unten schon während der Aufnahme; nach dem Stopp wird alles noch einmal mit Sprechern transkribiert.")
+                .muted()
+                .text_sm();
+        });
+        if toggle {
+            recording.set_paused(!paused);
+        }
+        if stop {
+            self.stop_recording();
+        }
+    }
+}
+
 /// Speaking shares as bars, with turns, longest turn, words and interruptions per speaker.
 fn statistics_dialog(ui: &mut Ui<'_>, doc: &Doc) {
     ui.dialog("stats").title("Gesprächsstatistik").children(|ui| {
@@ -1308,7 +1389,7 @@ impl Transcriber {
                     }
                 });
                 if self.voice_recording.is_some() {
-                    level_meter(ui, &self.levels);
+                    level_meter(ui, &self.levels, 240.0, 32.0);
                 }
                 if self.learning {
                     ui.text("Stimme wird gelernt…").muted().text_sm();
@@ -1384,8 +1465,8 @@ fn speaker_dot(ui: &mut Ui<'_>, speaker: usize) {
 }
 
 /// Bars of the recent input level, newest on the right.
-fn level_meter(ui: &mut Ui<'_>, levels: &VecDeque<f32>) {
-    ui.canvas(48 * 5, 32).paint(|p| {
+fn level_meter(ui: &mut Ui<'_>, levels: &VecDeque<f32>, width: impl Into<cpui::Sizing>, height: f32) {
+    ui.canvas(width, height).paint(|p| {
         let (w, h) = p.size();
         // Before its first layout the canvas has no size.
         if w < 1.0 || h < 2.0 {
@@ -1616,8 +1697,8 @@ mod live_tests {
     #[test]
     #[ignore]
     fn recording_draws() {
-        let mut app = Transcriber { open_at_start: None, ..Transcriber::default() };
-        let mut target = cpui::Offscreen::new(1040.0, 780.0, 1.0).unwrap();
+        let mut app = Transcriber { open_at_start: None, appearance_applied: true, ..Transcriber::default() };
+        let mut target = cpui::Offscreen::new(1320.0, 520.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         let path = std::env::temp_dir().join("transcriber-ui-test.wav");
         app.recording = Some(Recording::start(path, |r| {
@@ -1628,6 +1709,14 @@ mod live_tests {
             std::thread::sleep(Duration::from_millis(70));
         }
         assert!(!app.levels.is_empty());
+        if let Ok(path) = std::env::var("TRANSCRIBER_SNAPSHOT") {
+            let shot = target.snapshot();
+            let mut ppm = format!("P6 {} {} 255\n", shot.width, shot.height).into_bytes();
+            for p in &shot.pixels {
+                ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+            }
+            std::fs::write(path, ppm).unwrap();
+        }
         app.recording.take().unwrap().stop();
     }
 
