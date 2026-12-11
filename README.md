@@ -50,6 +50,11 @@ there, and Cargo 1.100's build-directory layout no longer creates that directory
 `cargo build` after `cargo clean` fails. The binary finds the libraries next to itself
 (`rpath $ORIGIN`); test binaries need `LD_LIBRARY_PATH=target/release`.
 
+Only one copy runs; a later launch hands its arguments to it. `transcriber --toggle-recording`
+starts or stops a recording, `transcriber --show` brings the window forward, and file names
+are queued for transcription. Bound to a key in the desktop's shortcut settings (KDE:
+System Settings → Shortcuts → Add Command), recording starts and stops from anywhere.
+
 To install it for your user, with a start menu entry and icon: `./install.sh`
 (`./install.sh --remove` undoes it; your data stays).
 

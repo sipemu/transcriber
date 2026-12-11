@@ -884,6 +884,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpui-desktop"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d19098ec17bc210164cd08f35fdd2e6a40cac32941b37673df5bba7ac44407"
+dependencies = [
+ "cpui",
+ "libc",
+ "windows",
+]
+
+[[package]]
 name = "cpui-icons"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3778,6 +3789,7 @@ dependencies = [
  "chrono",
  "cpal",
  "cpui",
+ "cpui-desktop",
  "dirs 7.0.0",
  "docx-rs",
  "genpdf",

@@ -181,6 +181,25 @@ const TARGET_LANGUAGES: [&str; 6] = ["Englische", "Deutsche", "Französische", "
 /// The widest a paragraph's text gets, about 80 characters.
 const TEXT_WIDTH: f32 = 760.0;
 
+/// What a launch asked for on the command line.
+#[derive(Debug, PartialEq)]
+enum Remote {
+    ToggleRecording,
+    Show,
+    Open(PathBuf),
+}
+
+/// Reads `--toggle-recording`, `--show` and file names; relative names count from `cwd`.
+fn remote_commands(args: &[std::ffi::OsString], cwd: &Path) -> Vec<Remote> {
+    args.iter()
+        .map(|arg| match arg.to_str() {
+            Some("--toggle-recording") => Remote::ToggleRecording,
+            Some("--show") => Remote::Show,
+            _ => Remote::Open(cwd.join(arg)),
+        })
+        .collect()
+}
+
 /// Words Whisper gave a lower probability are shaded.
 const UNSURE_WORD: f32 = 0.4;
 
@@ -279,6 +298,10 @@ struct Transcriber {
     doc: Option<Doc>,
     /// A file named on the command line, transcribed once the window is up.
     open_at_start: Option<PathBuf>,
+    /// Keeps the app to one process; later launches hand their arguments over.
+    instance: Option<cpui_desktop::SingleInstance>,
+    /// Commands from the command line, of this launch or a later one.
+    remote: Vec<Remote>,
     voices: Vec<Voice>,
     /// The name for the voice being learned.
     voice_name: String,
@@ -387,7 +410,9 @@ impl Default for Transcriber {
             error: None,
             notice: None,
             doc: None,
-            open_at_start: std::env::args_os().nth(1).map(PathBuf::from),
+            open_at_start: None,
+            instance: None,
+            remote: Vec::new(),
             voices: voices::load(),
             voice_name: String::new(),
             voice_recording: None,
@@ -2057,11 +2082,37 @@ fn file_name(path: &Path) -> String {
 }
 
 impl App for Transcriber {
+    fn update(&mut self, app: &mut cpui::AppControl<'_>) {
+        let Some(instance) = &self.instance else { return };
+        instance.wake_with(app.waker());
+        let mut any = false;
+        for activation in instance.activations() {
+            let commands = remote_commands(activation.args(), activation.cwd());
+            if commands.iter().any(|c| *c != Remote::ToggleRecording) || commands.is_empty() {
+                app.focus_window(cpui::Window::MAIN);
+            }
+            self.remote.extend(commands);
+            any = true;
+        }
+        if any {
+            // The commands need the interface; draw a frame.
+            app.waker().wake();
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        for command in std::mem::take(&mut self.remote) {
+            match command {
+                Remote::ToggleRecording if self.recording.is_some() => self.stop_recording(),
+                Remote::ToggleRecording if self.busy.is_none() => self.start_recording(ui),
+                Remote::Open(path) if self.recording.is_none() => self.enqueue(ui, [path]),
+                _ => {}
+            }
+        }
         self.handle_events(ui);
         self.save_settings();
         if let Some(path) = self.open_at_start.take() {
-            self.start_transcription(ui, path);
+            self.enqueue(ui, [path]);
         }
         let dropped = ui.dropped_files().to_vec();
         if !dropped.is_empty() && self.recording.is_none() {
@@ -2099,18 +2150,37 @@ impl App for Transcriber {
 
 fn main() -> Result<(), cpui::Error> {
     gpu::relaunch_if_wanted(settings::load().gpu_speakers);
+    // A second launch hands its arguments to the running app and ends.
+    let instance = match cpui_desktop::SingleInstance::acquire("io.github.sipemu.transcriber") {
+        Ok(cpui_desktop::Acquired::Held(instance)) => Some(instance),
+        Ok(cpui_desktop::Acquired::Forwarded) => return Ok(()),
+        Err(e) => {
+            eprintln!("Einzelinstanz nicht möglich: {e}");
+            None
+        }
+    };
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
     // The app id matches the start menu entry, transcriber.desktop, so the desktop shows its icon.
     let mut options = Options::new("Transcriber").app_id("transcriber").size(1320, 860).min_size(1080, 600);
     if let Ok(icon) = cpui::Bitmap::from_png(include_bytes!("../assets/transcriber-64.png")) {
         options = options.icon(icon);
     }
-    cpui::run(options, Transcriber::default())
+    let app = Transcriber { instance, remote: remote_commands(&args, &cwd), ..Transcriber::default() };
+    cpui::run(options, app)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use transcribe::Segment;
+
+    #[test]
+    fn reads_commands_from_the_command_line() {
+        let args: Vec<std::ffi::OsString> = ["--toggle-recording", "talk.mp3", "--show"].iter().map(Into::into).collect();
+        let commands = remote_commands(&args, Path::new("/home/a"));
+        assert_eq!(commands, [Remote::ToggleRecording, Remote::Open("/home/a/talk.mp3".into()), Remote::Show]);
+    }
 
     #[test]
     fn finds_times_in_a_summary() {
