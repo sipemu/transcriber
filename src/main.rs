@@ -105,6 +105,12 @@ fn summary_panel(ui: &mut Ui<'_>, summary: &str, open: &mut bool) -> (Option<f32
                     .clicked();
             });
             let lines: Vec<&str> = if *open { summary.lines().map(str::trim).filter(|l| !l.is_empty()).collect() } else { Vec::new() };
+            if lines.is_empty() {
+                return;
+            }
+            // A long protocol scrolls in its own area and leaves room for the transcript.
+            let height = (ui.window_size().1 * 0.4).max(160.0);
+            ui.scroll().w_fill().max_h(height).gap(6).children(|ui| {
             for (i, line) in lines.into_iter().enumerate() {
                 ui.key(i, |ui| {
                     if let Some(topic) = line.strip_prefix("### ") {
@@ -145,6 +151,7 @@ fn summary_panel(ui: &mut Ui<'_>, summary: &str, open: &mut bool) -> (Option<f32
                     }
                 });
             }
+            });
         });
     });
     (jump, closed)
@@ -2809,7 +2816,9 @@ mod finished_tests {
         app.search = "frankreich".into();
         app.appearance_applied = true;
         let doc = app.doc.as_mut().unwrap();
-        if std::env::var("TRANSCRIBER_SUMMARY").is_ok() {
+        if let Ok(file) = std::env::var("TRANSCRIBER_SUMMARY_FILE") {
+            doc.summary = std::fs::read_to_string(file).ok();
+        } else if std::env::var("TRANSCRIBER_SUMMARY").is_ok() {
             doc.summary = Some("## Zusammenfassung\nDas Budget lag über dem Plan, die Zahlen aus Frankreich fehlen noch [00:21].\n## Beschlüsse\n- Thema in die nächste Runde [01:03]\n## Aufgaben\n- Buchhaltung: Zahlen Frankreich liefern – nächste Woche [00:42]".into());
         }
         doc.duration = 90.0;
