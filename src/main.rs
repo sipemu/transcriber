@@ -1495,7 +1495,11 @@ impl Transcriber {
                                     Some(text) => {
                                         ui.text(text).line_height(26).selectable();
                                     }
-                                    None => paragraph_text(ui, doc, p, &query, now),
+                                    None => {
+                                        if let Some(at) = paragraph_text(ui, doc, p, &query, now) {
+                                            play_from = Some(at);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1925,6 +1929,8 @@ fn playback_row(ui: &mut Ui<'_>, at: Option<f32>, duration: f32, playing: bool) 
             action = Some(Playback::Skip(10.0));
         }
         ui.text(format_args!("{} / {}", clock(at.unwrap_or(0.0)), clock(duration))).mono().muted().text_sm();
+        ui.spacer();
+        ui.text("Klick auf ein Wort spielt ab dort").muted().text_sm();
     });
     action
 }
@@ -2003,14 +2009,18 @@ fn timeline(ui: &mut Ui<'_>, doc: &Doc, playing: Option<f32>, scrub: &mut Option
 }
 
 /// A paragraph's text, words Whisper was unsure of shaded and search hits marked. While the
-/// paragraph plays, `now` marks the word being spoken.
-fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str, now: Option<f32>) {
+/// paragraph plays, `now` marks the word being spoken. A click on a word returns its time, to
+/// play from there.
+fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str, now: Option<f32>) -> Option<f32> {
+    let foreground = ui.theme().foreground;
     let unsure = Color::hex(0xF59E0B).alpha(0.25);
     let found = Color::hex(0xFACC15).alpha(0.55);
     let spoken = ui.theme().accent.alpha(0.3);
     let current = now.and_then(|t| doc.spoken_word(paragraph, t));
     let matches = |text: &str| query.chars().count() >= 2 && text.to_lowercase().contains(query);
-    ui.rich_text::<()>(|t| {
+    let segments = &doc.segments[paragraph.segments.clone()];
+    // Each word is a link that looks like text: its key is the segment and word index.
+    let clicked = ui.rich_text::<(usize, usize)>(|t| {
         let mut first = true;
         for (i, s) in doc.segments[paragraph.segments.clone()].iter().enumerate() {
             let words: Vec<(&str, f32)> = if s.words.is_empty() {
@@ -2023,20 +2033,22 @@ fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str
                     t.text(" ");
                 }
                 first = false;
+                let run = t.link(word, (i, j)).text_color(foreground);
                 if current == Some((i, j)) {
-                    t.text(word).bg(spoken);
+                    run.bg(spoken);
                 } else if matches(word) {
-                    t.text(word).bg(found).font_bold();
+                    run.bg(found).font_bold();
                 } else if probability < UNSURE_WORD {
-                    t.text(word).bg(unsure);
-                } else {
-                    t.text(word);
+                    run.bg(unsure);
                 }
             }
         }
     })
     .line_height(26)
-    .selectable();
+    .selectable()
+    .clicked_key()?;
+    let segment = segments.get(clicked.0)?;
+    Some(segment.words.get(clicked.1).map_or(segment.start, |w| w.start))
 }
 
 /// A labelled progress bar, or `waiting` in its place while a step reports no progress yet.
