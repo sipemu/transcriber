@@ -107,8 +107,14 @@ fn summary_panel(ui: &mut Ui<'_>, summary: &str, open: &mut bool) -> (Option<f32
             let lines: Vec<&str> = if *open { summary.lines().map(str::trim).filter(|l| !l.is_empty()).collect() } else { Vec::new() };
             for (i, line) in lines.into_iter().enumerate() {
                 ui.key(i, |ui| {
+                    if let Some(topic) = line.strip_prefix("### ") {
+                        ui.row().pt(4).children(|ui| {
+                            ui.text(topic).font_weight(FontWeight::MEDIUM);
+                        });
+                        return;
+                    }
                     if let Some(heading) = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")) {
-                        ui.row().pt(6).children(|ui| {
+                        ui.row().pt(8).children(|ui| {
                             ui.text(heading).text_sm().font_weight(FontWeight::SEMIBOLD);
                         });
                         return;

@@ -253,13 +253,19 @@ pub fn transcript_text(doc: &crate::doc::Doc) -> String {
         .join("\n")
 }
 
-pub const SUMMARY_PROMPT: &str = "Du erstellst aus dem Transkript einer Besprechung ein knappes \
+pub const SUMMARY_PROMPT: &str = "Du erstellst aus dem Transkript einer Besprechung ein \
 Protokoll auf Deutsch, in genau diesen Abschnitten:\n\
 ## Zusammenfassung\n3 bis 6 Sätze zu Anlass, Themen und Ergebnis.\n\
+## Themen\nJe besprochenes Thema eine Überschrift „### <Thema>“, darunter mit „- “ die \
+Standpunkte (wer vertritt was, mit Namen) und zuletzt „- Ergebnis: …“.\n\
 ## Beschlüsse\nEine Liste mit „- “; was entschieden wurde.\n\
-## Aufgaben\nEine Liste mit „- “: wer – was – bis wann, soweit genannt.\n\
-Setze hinter jeden Punkt die Stelle im Transkript als [mm:ss]. Halte dich an das Gesagte und \
-erfinde nichts; fehlen Beschlüsse oder Aufgaben, schreibe „- Keine“. Antworte nur mit dem \
+## Wer macht was\nEine Liste mit „- <Name>: <Aufgabe> (bis <Frist>)“, die Frist nur, wenn \
+sie genannt wurde; nach Personen geordnet.\n\
+## Offen und zu klären\nEine Liste mit „- “: Fragen ohne Antwort, Entscheidungen, die \
+noch ausstehen, und was erst geprüft werden muss, möglichst mit wem.\n\
+Setze hinter jeden Punkt die Stelle im Transkript als [mm:ss], immer in eckigen Klammern. \
+Eine Frist ist ein Datum oder Termin, der im Gespräch genannt wird, nie eine Zeitmarke. Halte dich an das Gesagte und \
+erfinde nichts; fehlt etwas für einen Abschnitt, schreibe „- Keine“. Antworte nur mit dem \
 Protokoll.";
 
 /// Instructions for translating numbered lines into `language`.
