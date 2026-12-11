@@ -8,6 +8,7 @@ mod export;
 mod gpu;
 mod live;
 mod llm;
+mod parakeet;
 mod pipeline;
 mod player;
 mod recorder;

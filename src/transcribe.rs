@@ -19,7 +19,7 @@ pub struct Model {
     pub sha256: Option<&'static str>,
 }
 
-pub const MODELS: [Model; 8] = [
+pub const MODELS: [Model; 9] = [
     Model { name: "large-v3-turbo (q5, empfohlen)", file: "ggml-large-v3-turbo-q5_0.bin", size_mb: 547, sha256: Some("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2") },
     Model { name: "large-v3 (q5, genauer)", file: "ggml-large-v3-q5_0.bin", size_mb: 1080, sha256: Some("d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1") },
     Model { name: "large-v3 (am genauesten)", file: "ggml-large-v3.bin", size_mb: 3100, sha256: Some("64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2") },
@@ -27,6 +27,12 @@ pub const MODELS: [Model; 8] = [
     Model { name: "medium", file: "ggml-medium.bin", size_mb: 1530, sha256: Some("6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208") },
     Model { name: "small", file: "ggml-small.bin", size_mb: 488, sha256: Some("1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b") },
     Model { name: "base", file: "ggml-base.bin", size_mb: 148, sha256: Some("60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe") },
+    Model {
+        name: "Parakeet V3 (schnell ohne Grafikkarte)",
+        file: crate::parakeet::FILE,
+        size_mb: 487,
+        sha256: Some(crate::parakeet::SHA256),
+    },
     Model { name: "tiny", file: "ggml-tiny.bin", size_mb: 78, sha256: Some("be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21") },
 ];
 
@@ -53,14 +59,26 @@ pub fn models() -> Vec<Model> {
 
 impl Model {
     pub fn path(&self) -> PathBuf {
-        data_dir().join("models").join(self.file)
+        let models = data_dir().join("models");
+        if self.is_parakeet() { crate::parakeet::model_dir(&models) } else { models.join(self.file) }
+    }
+
+    /// Parakeet instead of Whisper.
+    pub fn is_parakeet(&self) -> bool {
+        self.file == crate::parakeet::FILE
     }
 
     pub fn is_downloaded(&self) -> bool {
-        self.path().is_file()
+        if self.is_parakeet() { self.path().join("tokens.txt").is_file() } else { self.path().is_file() }
     }
 
     pub fn download(&self, progress: impl FnMut(f32)) -> Result<()> {
+        if self.is_parakeet() {
+            let models = data_dir().join("models");
+            let archive = models.join("parakeet.tar.bz2");
+            download(crate::parakeet::URL, &archive, self.sha256, progress)?;
+            return crate::parakeet::unpack(&archive, &models);
+        }
         let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", self.file);
         download(&url, &self.path(), self.sha256, progress)
     }
@@ -102,6 +120,27 @@ impl SpeechMap {
 
 /// The speech of `audio` with the pauses cut out, and where each piece came from.
 fn cut_silence(audio: &[f32], vad_model: &Path) -> Result<(Vec<f32>, SpeechMap)> {
+    let gap = vec![0.0f32; (PIECE_GAP_SECONDS * 16_000.0) as usize];
+    let mut speech = Vec::new();
+    let mut map = SpeechMap::default();
+    for (start, end) in speech_pieces(audio, vad_model)? {
+        let from = ((start * 16_000.0) as usize).min(audio.len());
+        let to = ((end * 16_000.0) as usize).min(audio.len());
+        if to <= from {
+            continue;
+        }
+        if !speech.is_empty() {
+            speech.extend_from_slice(&gap);
+        }
+        let at = speech.len() as f32 / 16_000.0;
+        map.pieces.push((at, from as f32 / 16_000.0, (to - from) as f32 / 16_000.0));
+        speech.extend_from_slice(&audio[from..to]);
+    }
+    Ok((speech, map))
+}
+
+/// The stretches of speech in `audio`, start and end in seconds, found by Silero VAD.
+pub fn speech_pieces(audio: &[f32], vad_model: &Path) -> Result<Vec<(f32, f32)>> {
     let mut ctx_params = whisper_rs::WhisperVadContextParams::new();
     ctx_params.set_n_threads(4);
     ctx_params.set_use_gpu(false);
@@ -115,23 +154,7 @@ fn cut_silence(audio: &[f32], vad_model: &Path) -> Result<(Vec<f32>, SpeechMap)>
     params.set_min_silence_duration(500);
     params.set_speech_pad(200);
     let segments = ctx.segments_from_samples(params, audio).context("VAD fehlgeschlagen")?;
-    let gap = vec![0.0f32; (PIECE_GAP_SECONDS * 16_000.0) as usize];
-    let mut speech = Vec::new();
-    let mut map = SpeechMap::default();
-    for s in segments {
-        let from = ((s.start / 100.0 * 16_000.0) as usize).min(audio.len());
-        let to = ((s.end / 100.0 * 16_000.0) as usize).min(audio.len());
-        if to <= from {
-            continue;
-        }
-        if !speech.is_empty() {
-            speech.extend_from_slice(&gap);
-        }
-        let at = speech.len() as f32 / 16_000.0;
-        map.pieces.push((at, from as f32 / 16_000.0, (to - from) as f32 / 16_000.0));
-        speech.extend_from_slice(&audio[from..to]);
-    }
-    Ok((speech, map))
+    Ok(segments.map(|s| (s.start / 100.0, s.end / 100.0)).collect())
 }
 
 /// How to decode speech.
@@ -216,6 +239,11 @@ impl Engine {
         cancel: &Arc<AtomicBool>,
         mut callbacks: Callbacks,
     ) -> Result<Vec<Segment>> {
+        if model.is_parakeet() {
+            let progress = callbacks.progress;
+            let segment = callbacks.segment;
+            return crate::parakeet::transcribe(&model.path(), audio, cancel, progress, segment);
+        }
         let mut loaded = self.loaded.lock().unwrap();
         if loaded.as_ref().is_none_or(|(m, _)| *m != model) {
             (callbacks.loading_model)();
@@ -393,6 +421,9 @@ mod tests {
         let sample = std::env::var("TRANSCRIBER_SAMPLE").expect("TRANSCRIBER_SAMPLE");
         let file = std::env::var("TRANSCRIBER_MODEL").unwrap_or("ggml-tiny.bin".into());
         let model = *MODELS.iter().find(|m| m.file == file).expect("unknown model");
+        if !model.is_downloaded() {
+            model.download(|_| {}).unwrap();
+        }
         let audio = load_audio(Path::new(&sample)).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let callbacks = Callbacks {
