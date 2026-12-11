@@ -89,6 +89,21 @@ in four and one off in three, so a fixed count is more reliable when it is known
 speaks less than 2 % of the time is given to another speaker. The comparison is the ignored
 test `compare_settings` in `src/speakers.rs`.
 
+Six German conversations of two to six speakers, built from the European Parliament
+recordings of [VoxPopuli](https://github.com/facebookresearch/voxpopuli) (CC0) with
+`eval/voxpopuli_meetings.py`, confirmed the thresholds: five right, one off by one (seven
+found for six people). Across all thirteen recordings, nine counts were right and four one
+off. To evaluate recordings of your own with known speaker count:
+
+```sh
+# Once per recording: run the speaker search and cache its result.
+LD_LIBRARY_PATH=target/release TRANSCRIBER_SAMPLE=talk.wav TRANSCRIBER_CACHE=talk.cache \
+  target/release/build/transcriber/*/out/transcriber-* tune_on_recording --ignored --nocapture
+# Then compare settings across the caches, each with its true speaker count.
+LD_LIBRARY_PATH=target/release TRANSCRIBER_EVAL=talk.cache:3,other.cache:5 \
+  target/release/build/transcriber/*/out/transcriber-* compare_settings --ignored --nocapture
+```
+
 ## Tests
 
 ```sh

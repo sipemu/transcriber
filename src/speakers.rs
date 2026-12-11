@@ -17,7 +17,9 @@ const MIN_EMBEDDING_SECONDS: f32 = 1.0;
 /// cluster with less speech than `MIN_SPEAKER_SHARE` of the total is folded into the others.
 /// Chosen on seven meetings of known speaker count (one German with five people, six English
 /// AMI meetings with four, single room microphone): this pair found the right count in four
-/// and was one off in the other three; 0.72 with 1 % was right in one.
+/// and was one off in the other three; 0.72 with 1 % was right in one. Checked on six German
+/// conversations of two to six speakers built from VoxPopuli (`eval/voxpopuli_meetings.py`):
+/// right in five, one off with six speakers; no other setting did better on all thirteen.
 pub const MERGE_SIMILARITY: f32 = 0.70;
 const MIN_SPEAKER_SHARE: f32 = 0.02;
 /// Softmax temperature turning cosine similarities into probabilities.
