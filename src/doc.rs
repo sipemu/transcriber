@@ -1,0 +1,360 @@
+//! The transcript on screen: segments, speaker names and the voice data behind them, saved in
+//! the history as JSON.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::speakers;
+use crate::transcribe::{Segment, clock};
+use crate::voices::Voice;
+
+/// The transcript on screen.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Doc {
+    /// Names the file in the history; the time it was made, as `2026-12-11-163405`.
+    pub id: String,
+    pub source: PathBuf,
+    pub duration: f32,
+    pub segments: Vec<Segment>,
+    /// Editable names, one per speaker.
+    pub names: Vec<String>,
+    /// Voice embedding per segment, for merging speakers.
+    pub embeddings: Vec<Option<Vec<f32>>>,
+    /// Per speaker, the learned voice it was recognized as and the similarity.
+    pub recognized: Vec<Option<(String, f32)>>,
+    pub finished: bool,
+    /// The decoded audio, loaded when first played.
+    #[serde(skip)]
+    pub audio: Option<Arc<Vec<f32>>>,
+    /// Changed since it was last saved.
+    #[serde(skip)]
+    pub dirty: bool,
+}
+
+/// Consecutive segments of one speaker, shown as one paragraph.
+pub struct Paragraph {
+    pub start: f32,
+    pub speaker: Option<usize>,
+    pub segments: std::ops::Range<usize>,
+}
+
+impl Doc {
+    pub fn new(source: PathBuf) -> Doc {
+        Doc {
+            id: chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string(),
+            source,
+            ..Doc::default()
+        }
+    }
+
+    /// The name shown in the history: the date for recordings, else the file name.
+    pub fn title(&self) -> String {
+        title_of(&self.source)
+    }
+
+    /// The paragraph that contains `time`, by index.
+    pub fn paragraph_at(paragraphs: &[Paragraph], time: f32) -> Option<usize> {
+        paragraphs.iter().rposition(|p| p.start <= time)
+    }
+
+    /// Replaces the text of a paragraph's segments by `text`, as one segment.
+    pub fn edit(&mut self, segments: std::ops::Range<usize>, text: &str) {
+        let first = segments.start;
+        let last = &self.segments[segments.end - 1];
+        let (end, overlap) = (last.end, self.segments[segments.clone()].iter().find_map(|s| s.overlap));
+        let embedding = speakers::mean_embedding(&self.embeddings[segments.clone()]);
+        let segment = &mut self.segments[first];
+        segment.text = text.trim().to_string();
+        segment.end = end;
+        segment.words.clear();
+        segment.overlap = overlap;
+        // The probabilities of the first segment stand for the paragraph.
+        self.segments.drain(first + 1..segments.end);
+        if self.embeddings.len() > first {
+            self.embeddings[first] = embedding;
+            self.embeddings.drain(first + 1..segments.end.min(self.embeddings.len()));
+        }
+        self.dirty = true;
+    }
+
+    pub fn paragraphs(&self) -> Vec<Paragraph> {
+        let mut paragraphs: Vec<Paragraph> = Vec::new();
+        let mut length = 0;
+        for (i, s) in self.segments.iter().enumerate() {
+            if let Some(last) = paragraphs.last_mut() {
+                let previous = &self.segments[i - 1];
+                let same_speaker = last.speaker == s.speaker;
+                // Without speakers, pauses and length make the paragraphs.
+                let pause = s.start - previous.end > if s.speaker.is_some() { 8.0 } else { 2.0 };
+                let sentence_end = previous.text.ends_with(['.', '?', '!']);
+                if same_speaker && !pause && !(length > 700 && sentence_end) {
+                    last.segments.end = i + 1;
+                    length += s.text.len();
+                    continue;
+                }
+            }
+            paragraphs.push(Paragraph { start: s.start, speaker: s.speaker, segments: i..i + 1 });
+            length = s.text.len();
+        }
+        paragraphs
+    }
+
+    pub fn text_of(&self, paragraph: &Paragraph) -> String {
+        let mut text = String::new();
+        for s in &self.segments[paragraph.segments.clone()] {
+            if !text.is_empty() && !s.text.starts_with([',', '.', '?', '!']) {
+                text.push(' ');
+            }
+            text.push_str(&s.text);
+        }
+        text
+    }
+
+    /// The mean probability per speaker over the paragraph's segments, longer ones counting
+    /// more; empty when the segments have none, as after a manual assignment.
+    pub fn probabilities(&self, paragraph: &Paragraph) -> Vec<f32> {
+        let mut sum = vec![0.0f32; self.names.len()];
+        let mut weight = 0.0;
+        for s in &self.segments[paragraph.segments.clone()] {
+            if s.probabilities.len() == sum.len() {
+                let w = s.end - s.start;
+                sum.iter_mut().zip(&s.probabilities).for_each(|(a, p)| *a += p * w);
+                weight += w;
+            }
+        }
+        if weight == 0.0 {
+            return Vec::new();
+        }
+        sum.iter().map(|p| p / weight).collect()
+    }
+
+    /// Speaking time per speaker in seconds.
+    pub fn speaking_time(&self) -> Vec<f32> {
+        let mut time = vec![0.0; self.names.len()];
+        for s in &self.segments {
+            if let Some(t) = s.speaker.and_then(|sp| time.get_mut(sp)) {
+                *t += s.end - s.start;
+            }
+        }
+        time
+    }
+
+    /// Gives the paragraph's segments to `speaker`; a choice by hand counts as certain.
+    pub fn reassign(&mut self, segments: std::ops::Range<usize>, speaker: usize) {
+        self.dirty = true;
+        for s in &mut self.segments[segments] {
+            s.speaker = Some(speaker);
+            s.probabilities.clear();
+            if s.overlap == Some(speaker) {
+                s.overlap = None;
+            }
+        }
+    }
+
+    /// The other speakers talking at the same time somewhere in the paragraph.
+    pub fn overlaps(&self, paragraph: &Paragraph) -> Vec<usize> {
+        let mut others: Vec<usize> = Vec::new();
+        for s in &self.segments[paragraph.segments.clone()] {
+            if let Some(o) = s.overlap.filter(|o| !others.contains(o)) {
+                others.push(o);
+            }
+        }
+        others
+    }
+
+    /// The mean voice of `speaker`, to be learned under its name.
+    pub fn voice_of(&self, speaker: usize) -> Option<Voice> {
+        let centroids = speakers::centroids(&self.segments, &self.embeddings, self.names.len());
+        let embedding = centroids.into_iter().nth(speaker).flatten()?;
+        Some(Voice { name: self.names[speaker].trim().to_string(), embedding })
+    }
+
+    pub fn merge(&mut self, from: usize, into: usize) {
+        self.dirty = true;
+        // Rescoring would undo the assignments made by hand.
+        let manual: Vec<usize> = (0..self.segments.len())
+            .filter(|&i| self.segments[i].probabilities.is_empty())
+            .collect();
+        let speakers = self.names.len();
+        speakers::merge(&mut self.segments, &self.embeddings, from, into, speakers);
+        for i in manual {
+            self.segments[i].probabilities.clear();
+        }
+        self.names.remove(from);
+        if from < self.recognized.len() {
+            self.recognized.remove(from);
+        }
+    }
+
+    pub fn name(&self, speaker: usize) -> &str {
+        self.names.get(speaker).map_or("?", String::as_str)
+    }
+
+    /// The transcript as plain text, Markdown or SubRip subtitles, chosen by the file extension.
+    pub fn export(&self, extension: &str) -> String {
+        let mut out = String::new();
+        match extension {
+            "srt" => {
+                for (i, s) in self.segments.iter().enumerate() {
+                    let speaker = s.speaker.map(|sp| format!("{}: ", self.name(sp))).unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "{}\n{} --> {}\n{speaker}{}\n",
+                        i + 1,
+                        srt_time(s.start),
+                        srt_time(s.end),
+                        s.text
+                    );
+                }
+            }
+            "md" => {
+                let _ = writeln!(out, "# {}\n", file_name(&self.source));
+                for p in self.paragraphs() {
+                    match p.speaker {
+                        Some(sp) => {
+                            let _ = writeln!(out, "**{}** · _{}_  ", self.name(sp), clock(p.start));
+                        }
+                        None => {
+                            let _ = writeln!(out, "_{}_  ", clock(p.start));
+                        }
+                    }
+                    let _ = writeln!(out, "{}\n", self.text_of(&p));
+                }
+            }
+            _ => {
+                for p in self.paragraphs() {
+                    match p.speaker {
+                        Some(sp) => {
+                            let _ = writeln!(out, "[{}] {}:", clock(p.start), self.name(sp));
+                        }
+                        None => {
+                            let _ = writeln!(out, "[{}]", clock(p.start));
+                        }
+                    }
+                    let _ = writeln!(out, "{}\n", self.text_of(&p));
+                }
+            }
+        }
+        out.trim_end().to_string() + "\n"
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// "Aufnahme 10.12.2026 20:30" for the app's own recordings, else the file name.
+fn title_of(source: &Path) -> String {
+    let name = file_name(source);
+    let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    match chrono::NaiveDateTime::parse_from_str(stem.trim_start_matches("aufnahme-"), "%Y-%m-%d-%H%M%S") {
+        Ok(t) if stem.starts_with("aufnahme-") => t.format("Aufnahme %d.%m.%Y %H:%M").to_string(),
+        _ => name,
+    }
+}
+
+/// A transcript in the history, without its segments.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Entry {
+    pub id: String,
+    pub title: String,
+    pub duration: f32,
+    pub speakers: usize,
+}
+
+fn history_dir() -> PathBuf {
+    crate::download::data_dir().join("transkripte")
+}
+
+/// Saves the transcript and its entry in the history.
+pub fn save(doc: &Doc) -> anyhow::Result<()> {
+    std::fs::create_dir_all(history_dir())?;
+    let entry =
+        Entry { id: doc.id.clone(), title: doc.title(), duration: doc.duration, speakers: doc.names.len() };
+    std::fs::write(history_dir().join(format!("{}.json", doc.id)), serde_json::to_vec(doc)?)?;
+    std::fs::write(history_dir().join(format!("{}.entry.json", doc.id)), serde_json::to_vec(&entry)?)?;
+    Ok(())
+}
+
+/// The history, newest first.
+pub fn history() -> Vec<Entry> {
+    let Ok(dir) = std::fs::read_dir(history_dir()) else { return Vec::new() };
+    let mut entries: Vec<Entry> = dir
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".entry.json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect();
+    entries.sort_by(|a, b| b.id.cmp(&a.id));
+    entries
+}
+
+pub fn load(id: &str) -> anyhow::Result<Doc> {
+    let bytes = std::fs::read(history_dir().join(format!("{id}.json")))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Removes a transcript from the history; its audio file stays.
+pub fn delete(id: &str) -> anyhow::Result<()> {
+    std::fs::remove_file(history_dir().join(format!("{id}.json")))?;
+    std::fs::remove_file(history_dir().join(format!("{id}.entry.json")))?;
+    Ok(())
+}
+
+fn srt_time(seconds: f32) -> String {
+    let ms = (seconds.max(0.0) * 1000.0) as u64;
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc() -> Doc {
+        let segment = |start: f32, text: &str, speaker| Segment {
+            start,
+            end: start + 2.0,
+            text: text.into(),
+            speaker: Some(speaker),
+            ..Segment::default()
+        };
+        Doc {
+            id: "2026-12-11-120000".into(),
+            source: PathBuf::from("/tmp/aufnahme-2026-12-11-120000.ogg"),
+            duration: 8.0,
+            segments: vec![segment(0.0, "Hallo", 0), segment(2.0, "zusammen.", 0), segment(4.0, "Hi.", 1)],
+            names: vec!["Anna".into(), "Ben".into()],
+            embeddings: vec![Some(vec![1.0, 0.0]), Some(vec![0.0, 1.0]), None],
+            finished: true,
+            ..Doc::default()
+        }
+    }
+
+    #[test]
+    fn editing_a_paragraph_makes_it_one_segment() {
+        let mut d = doc();
+        let p = &d.paragraphs()[0];
+        assert_eq!(d.text_of(p), "Hallo zusammen.");
+        d.edit(p.segments.clone(), "Hallo, zusammen!");
+        assert_eq!(d.segments.len(), 2);
+        assert_eq!(d.embeddings.len(), 2);
+        assert_eq!((d.segments[0].start, d.segments[0].end), (0.0, 4.0));
+        assert_eq!(d.text_of(&d.paragraphs()[0]), "Hallo, zusammen!");
+        assert!(d.dirty);
+    }
+
+    #[test]
+    fn keeps_names_and_segments_through_json() {
+        let d = doc();
+        let back: Doc = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        assert_eq!(back.names, d.names);
+        assert_eq!(back.segments.len(), 3);
+        assert_eq!(back.export("txt"), d.export("txt"));
+        assert_eq!(d.title(), "Aufnahme 11.12.2026 12:00");
+    }
+}

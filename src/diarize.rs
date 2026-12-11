@@ -306,7 +306,10 @@ mod tests {
     use super::*;
 
     fn words(times: &[(f32, &str)]) -> Vec<Word> {
-        times.iter().map(|&(t, w)| Word { start: t, end: t + 0.4, text: w.into() }).collect()
+        times
+            .iter()
+            .map(|&(t, w)| Word { start: t, end: t + 0.4, text: w.into(), probability: 1.0 })
+            .collect()
     }
 
     #[test]

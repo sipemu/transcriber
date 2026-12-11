@@ -3173,6 +3173,8 @@ dependencies = [
  "cpui",
  "dirs 7.0.0",
  "hound",
+ "serde",
+ "serde_json",
  "sherpa-rs",
  "ureq",
  "whisper-rs",

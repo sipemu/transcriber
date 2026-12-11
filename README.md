@@ -13,6 +13,12 @@ voice embeddings).
 - Record from the default microphone, with a level meter; recordings are kept as Opus.
 - Open or drop any audio or video file ffmpeg can read.
 - Live text while transcribing, with progress and remaining time.
+- Names and terms that occur can be given to Whisper as context.
+- Silence is cut out before decoding (Silero VAD): faster, and less text made up in pauses.
+- Words Whisper was unsure of are shaded.
+- Click a paragraph's time to play the audio from there; playback follows the text.
+- Edit a paragraph's text; search the transcript (Ctrl+F).
+- History of transcripts in a sidebar, saved automatically; settings are remembered.
 - Paragraphs per speaker, with editable speaker names and speaking time.
 - Speaker count automatic or fixed (2–6 people).
 - Per sentence: the probability of each speaker; uncertain paragraphs are marked.
@@ -34,14 +40,15 @@ voice embeddings).
 ## Build and run
 
 ```sh
-mkdir -p target/release/deps   # see below
-cargo build --release
+./build.sh                       # cargo build --release
 ./target/release/transcriber [audio-file]
+./build.sh test                  # other cargo commands, always --release
 ```
 
-`sherpa-rs-sys` copies its shared libraries into `target/<profile>/deps`, which Cargo 1.100's
-build-directory layout no longer creates; the build fails without that directory. The binary
-finds the libraries next to itself (`rpath $ORIGIN`).
+`build.sh` first creates `target/<profile>/deps`: `sherpa-rs-sys` copies its shared libraries
+there, and Cargo 1.100's build-directory layout no longer creates that directory, so a plain
+`cargo build` after `cargo clean` fails. The binary finds the libraries next to itself
+(`rpath $ORIGIN`); test binaries need `LD_LIBRARY_PATH=target/release`.
 
 On first use, the app downloads the chosen Whisper model (from Hugging Face) and the speaker
 models (from the sherpa-onnx releases, about 35 MB).
@@ -56,23 +63,28 @@ Everything lives in `~/.local/share/transcriber/`:
 | `sprecher/` | Speaker segmentation and embedding models |
 | `aufnahmen/` | Recordings and their transcripts |
 | `stimmen/` | Learned voices, one file each |
+| `transkripte/` | History: each transcript as JSON, with an entry file for the list |
+| `einstellungen.json` | Model, language, speaker mode, terms, silence skipping |
 
 ## How speakers are found
 
-1. Whisper transcribes the audio into sentences with word timestamps.
+1. Silero VAD cuts out the pauses; Whisper transcribes the speech into sentences with word
+   timestamps, which are mapped back to the original times.
 2. sherpa-onnx (pyannote segmentation 3.0, CAM++ embeddings) finds who speaks when. Its
    clustering threshold is set low on purpose, so it splits people into several clusters.
 3. Sentences are split where the speaker changes, judged word by word.
-4. Each sentence gets its own voice embedding. Clusters with under 1 % of the speech are folded
-   in, clusters with similar mean voices (cosine ≥ 0.72) are merged, and each sentence goes to
+4. Each sentence gets its own voice embedding. Clusters with under 2 % of the speech are folded
+   in, clusters with similar mean voices (cosine ≥ 0.70) are merged, and each sentence goes to
    the most similar speaker. A softmax over the similarities gives the probabilities.
 5. Overlapping turns from the segmentation mark sentences where two people talk at once.
 6. Speakers whose mean voice matches a learned voice (cosine ≥ 0.72) get its name.
 
-The thresholds were tuned on one 54-minute German meeting with five people and on
-sherpa-onnx's four-speaker sample; the reasoning is in the comments next to each constant.
-Automatic speaker counts can still be off on very different recordings; a fixed count is
-more reliable.
+The thresholds were chosen on seven meetings of known speaker count, all with one room
+microphone: a German one with five people and six English
+[AMI](https://groups.inf.ed.ac.uk/ami/corpus/) meetings with four. The automatic count was right
+in four and one off in three, so a fixed count is more reliable when it is known. Someone who
+speaks less than 2 % of the time is given to another speaker. The comparison is the ignored
+test `compare_settings` in `src/speakers.rs`.
 
 ## Tests
 
@@ -89,6 +101,9 @@ LD_LIBRARY_PATH=target/release TRANSCRIBER_SAMPLE=meeting.wav \
 
 ## Known issues
 
-- whisper-rs 0.16's `set_abort_callback_safe` aborts every run; the app uses the raw callback.
+- whisper-rs 0.16's `set_abort_callback_safe` aborts every run; the app uses the raw callback
+  ([issue 277](https://codeberg.org/tazz4843/whisper-rs/issues/277), fixed by pull request 278).
+- whisper.cpp's own VAD only runs in `whisper_full`, not in the state-based call whisper-rs
+  makes, so the app cuts the silence itself.
 - Beam search did not finish on the Vulkan backend, so decoding is greedy.
 - Speaker diarization runs on the CPU and takes about 10 minutes per hour of audio.

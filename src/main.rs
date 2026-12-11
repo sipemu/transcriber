@@ -2,9 +2,12 @@
 //! tell the speakers apart, all on this computer.
 
 mod diarize;
+mod doc;
 mod download;
 mod pipeline;
+mod player;
 mod recorder;
+mod settings;
 mod speakers;
 mod transcribe;
 mod voices;
@@ -18,12 +21,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use cpui::{App, Color, FileDialog, FontWeight, IconName, Options, Rect, Ui, Waker};
+use cpui::{App, Color, FileDialog, FontWeight, IconName, Options, Rect, Shortcut, Ui, Waker};
+
+use doc::{Doc, Paragraph};
+use player::Player;
 
 use download::data_dir;
 use pipeline::{Settings, Speakers, Transcript, Update};
 use recorder::Recording;
-use transcribe::{Engine, MODELS, Model, Segment, clock};
+use transcribe::{Decode, Engine, MODELS, Model, clock};
 use voices::Voice;
 
 const LANGUAGES: [(&str, &str); 6] = [
@@ -45,6 +51,9 @@ const SPEAKER_MODES: [(Speakers, &str); 7] = [
     (Speakers::Off, "Aus"),
 ];
 
+/// Words Whisper gave a lower probability are shaded.
+const UNSURE_WORD: f32 = 0.4;
+
 const AUDIO_EXTENSIONS: [&str; 10] =
     ["wav", "mp3", "m4a", "ogg", "opus", "flac", "aac", "webm", "mp4", "mkv"];
 
@@ -64,6 +73,8 @@ enum Event {
     Downloaded(Result<()>),
     VoiceRecorded(Result<PathBuf>),
     VoiceLearned(Result<Voice>),
+    /// The decoded audio of the transcript with this id, for playing it.
+    AudioLoaded(String, Result<Arc<Vec<f32>>>),
 }
 
 /// Sends events from worker threads and wakes the UI.
@@ -106,197 +117,13 @@ impl Busy {
     }
 }
 
-/// The transcript on screen.
-struct Doc {
-    source: PathBuf,
-    duration: f32,
-    segments: Vec<Segment>,
-    /// Editable names, one per speaker.
-    names: Vec<String>,
-    /// Voice embedding per segment, for merging speakers.
-    embeddings: Vec<Option<Vec<f32>>>,
-    /// Per speaker, the learned voice it was recognized as and the similarity.
-    recognized: Vec<Option<(String, f32)>>,
-    finished: bool,
-}
-
-/// Consecutive segments of one speaker, shown as one paragraph.
-struct Paragraph {
-    start: f32,
-    speaker: Option<usize>,
-    segments: std::ops::Range<usize>,
-}
-
-impl Doc {
-    fn paragraphs(&self) -> Vec<Paragraph> {
-        let mut paragraphs: Vec<Paragraph> = Vec::new();
-        let mut length = 0;
-        for (i, s) in self.segments.iter().enumerate() {
-            if let Some(last) = paragraphs.last_mut() {
-                let previous = &self.segments[i - 1];
-                let same_speaker = last.speaker == s.speaker;
-                // Without speakers, pauses and length make the paragraphs.
-                let pause = s.start - previous.end > if s.speaker.is_some() { 8.0 } else { 2.0 };
-                let sentence_end = previous.text.ends_with(['.', '?', '!']);
-                if same_speaker && !pause && !(length > 700 && sentence_end) {
-                    last.segments.end = i + 1;
-                    length += s.text.len();
-                    continue;
-                }
-            }
-            paragraphs.push(Paragraph { start: s.start, speaker: s.speaker, segments: i..i + 1 });
-            length = s.text.len();
-        }
-        paragraphs
-    }
-
-    fn text_of(&self, paragraph: &Paragraph) -> String {
-        let mut text = String::new();
-        for s in &self.segments[paragraph.segments.clone()] {
-            if !text.is_empty() && !s.text.starts_with([',', '.', '?', '!']) {
-                text.push(' ');
-            }
-            text.push_str(&s.text);
-        }
-        text
-    }
-
-    /// The mean probability per speaker over the paragraph's segments, longer ones counting
-    /// more; empty when the segments have none, as after a manual assignment.
-    fn probabilities(&self, paragraph: &Paragraph) -> Vec<f32> {
-        let mut sum = vec![0.0f32; self.names.len()];
-        let mut weight = 0.0;
-        for s in &self.segments[paragraph.segments.clone()] {
-            if s.probabilities.len() == sum.len() {
-                let w = s.end - s.start;
-                sum.iter_mut().zip(&s.probabilities).for_each(|(a, p)| *a += p * w);
-                weight += w;
-            }
-        }
-        if weight == 0.0 {
-            return Vec::new();
-        }
-        sum.iter().map(|p| p / weight).collect()
-    }
-
-    /// Speaking time per speaker in seconds.
-    fn speaking_time(&self) -> Vec<f32> {
-        let mut time = vec![0.0; self.names.len()];
-        for s in &self.segments {
-            if let Some(t) = s.speaker.and_then(|sp| time.get_mut(sp)) {
-                *t += s.end - s.start;
-            }
-        }
-        time
-    }
-
-    /// Gives the paragraph's segments to `speaker`; a choice by hand counts as certain.
-    fn reassign(&mut self, segments: std::ops::Range<usize>, speaker: usize) {
-        for s in &mut self.segments[segments] {
-            s.speaker = Some(speaker);
-            s.probabilities.clear();
-            if s.overlap == Some(speaker) {
-                s.overlap = None;
-            }
-        }
-    }
-
-    /// The other speakers talking at the same time somewhere in the paragraph.
-    fn overlaps(&self, paragraph: &Paragraph) -> Vec<usize> {
-        let mut others: Vec<usize> = Vec::new();
-        for s in &self.segments[paragraph.segments.clone()] {
-            if let Some(o) = s.overlap.filter(|o| !others.contains(o)) {
-                others.push(o);
-            }
-        }
-        others
-    }
-
-    /// The mean voice of `speaker`, to be learned under its name.
-    fn voice_of(&self, speaker: usize) -> Option<Voice> {
-        let centroids = speakers::centroids(&self.segments, &self.embeddings, self.names.len());
-        let embedding = centroids.into_iter().nth(speaker).flatten()?;
-        Some(Voice { name: self.names[speaker].trim().to_string(), embedding })
-    }
-
-    fn merge(&mut self, from: usize, into: usize) {
-        // Rescoring would undo the assignments made by hand.
-        let manual: Vec<usize> = (0..self.segments.len())
-            .filter(|&i| self.segments[i].probabilities.is_empty())
-            .collect();
-        let speakers = self.names.len();
-        speakers::merge(&mut self.segments, &self.embeddings, from, into, speakers);
-        for i in manual {
-            self.segments[i].probabilities.clear();
-        }
-        self.names.remove(from);
-        if from < self.recognized.len() {
-            self.recognized.remove(from);
-        }
-    }
-
-    fn name(&self, speaker: usize) -> &str {
-        self.names.get(speaker).map_or("?", String::as_str)
-    }
-
-    /// The transcript as plain text, Markdown or SubRip subtitles, chosen by the file extension.
-    fn export(&self, extension: &str) -> String {
-        let mut out = String::new();
-        match extension {
-            "srt" => {
-                for (i, s) in self.segments.iter().enumerate() {
-                    let speaker = s.speaker.map(|sp| format!("{}: ", self.name(sp))).unwrap_or_default();
-                    let _ = writeln!(
-                        out,
-                        "{}\n{} --> {}\n{speaker}{}\n",
-                        i + 1,
-                        srt_time(s.start),
-                        srt_time(s.end),
-                        s.text
-                    );
-                }
-            }
-            "md" => {
-                let _ = writeln!(out, "# {}\n", file_name(&self.source));
-                for p in self.paragraphs() {
-                    match p.speaker {
-                        Some(sp) => {
-                            let _ = writeln!(out, "**{}** · _{}_  ", self.name(sp), clock(p.start));
-                        }
-                        None => {
-                            let _ = writeln!(out, "_{}_  ", clock(p.start));
-                        }
-                    }
-                    let _ = writeln!(out, "{}\n", self.text_of(&p));
-                }
-            }
-            _ => {
-                for p in self.paragraphs() {
-                    match p.speaker {
-                        Some(sp) => {
-                            let _ = writeln!(out, "[{}] {}:", clock(p.start), self.name(sp));
-                        }
-                        None => {
-                            let _ = writeln!(out, "[{}]", clock(p.start));
-                        }
-                    }
-                    let _ = writeln!(out, "{}\n", self.text_of(&p));
-                }
-            }
-        }
-        out.trim_end().to_string() + "\n"
-    }
-}
-
-fn srt_time(seconds: f32) -> String {
-    let ms = (seconds.max(0.0) * 1000.0) as u64;
-    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
-}
-
 struct Transcriber {
     model: Model,
     language: &'static str,
     speakers: Speakers,
+    /// Names and terms given to Whisper as context.
+    vocabulary: String,
+    skip_silence: bool,
     recording: Option<Recording>,
     levels: VecDeque<f32>,
     level_sampled: Instant,
@@ -315,17 +142,55 @@ struct Transcriber {
     engine: Engine,
     sender: Sender<Event>,
     events: Receiver<Event>,
+    /// The settings as last saved, to save again only on a change.
+    saved: settings::Settings,
+    history: Vec<doc::Entry>,
+    player: Option<Player>,
+    /// Where to start playing once the audio is decoded.
+    pending_play: Option<f32>,
+    /// The paragraph being played, followed by scrolling.
+    followed: Option<usize>,
+    /// The paragraph being edited, by its first segment, and its text.
+    editing: Option<(usize, String)>,
+    search: String,
+    /// Which search hit is selected.
+    hit: usize,
+    focus_search: bool,
+    /// A paragraph to scroll to in the next frame.
+    scroll_to: Option<usize>,
+    /// When the open transcript last changed, to save it a moment later.
+    changed_at: Instant,
 }
 
 impl Default for Transcriber {
     fn default() -> Self {
         let (sender, events) = channel();
-        // The best model that is already downloaded, else the recommended one.
-        let model = MODELS.iter().copied().find(Model::is_downloaded).unwrap_or(MODELS[0]);
+        let saved = settings::load();
+        // The saved model, else the best one already downloaded, else the recommended one.
+        let model = MODELS
+            .iter()
+            .copied()
+            .find(|m| m.file == saved.model)
+            .or_else(|| MODELS.iter().copied().find(Model::is_downloaded))
+            .unwrap_or(MODELS[0]);
+        let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
         Transcriber {
             model,
-            language: "de",
-            speakers: Speakers::Auto,
+            language,
+            speakers: saved.speakers,
+            vocabulary: saved.vocabulary.clone(),
+            skip_silence: saved.skip_silence,
+            saved,
+            history: doc::history(),
+            player: None,
+            pending_play: None,
+            followed: None,
+            editing: None,
+            search: String::new(),
+            hit: 0,
+            focus_search: false,
+            scroll_to: None,
+            changed_at: Instant::now(),
             recording: None,
             levels: VecDeque::new(),
             level_sampled: Instant::now(),
@@ -347,6 +212,24 @@ impl Default for Transcriber {
 }
 
 impl Transcriber {
+    fn settings(&self) -> settings::Settings {
+        settings::Settings {
+            model: self.model.file.to_string(),
+            language: self.language.to_string(),
+            speakers: self.speakers,
+            vocabulary: self.vocabulary.clone(),
+            skip_silence: self.skip_silence,
+        }
+    }
+
+    /// Saves the settings when they changed since the last save.
+    fn save_settings(&mut self) {
+        let current = self.settings();
+        if current != self.saved && settings::save(&current).is_ok() {
+            self.saved = current;
+        }
+    }
+
     fn notify(&self, ui: &Ui<'_>) -> Notify {
         Notify { sender: self.sender.clone(), waker: ui.waker() }
     }
@@ -378,6 +261,19 @@ impl Transcriber {
                             self.voices = voices::load();
                         }
                         Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                    }
+                }
+                Event::AudioLoaded(id, result) => {
+                    let from = self.pending_play.take();
+                    let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) else { continue };
+                    match result {
+                        Ok(audio) => {
+                            doc.audio = Some(audio.clone());
+                            if let Some(from) = from {
+                                self.player = Some(Player::start(audio, from));
+                            }
+                        }
+                        Err(e) => self.error = Some(format!("Abspielen: {e:#}")),
                     }
                 }
                 Event::Download(fraction) => self.download = Some(fraction),
@@ -423,6 +319,7 @@ impl Transcriber {
                     })
                     .collect();
                 doc.recognized = transcript.recognized;
+                doc.dirty = true;
                 doc.finished = true;
                 self.notice = transcript
                     .speaker_error
@@ -485,7 +382,11 @@ impl Transcriber {
         let cancel = Arc::new(AtomicBool::new(false));
         let settings = Settings {
             model: self.model,
-            language: (self.language != "auto").then_some(self.language),
+            decode: Decode {
+                language: (self.language != "auto").then_some(self.language),
+                vocabulary: self.vocabulary.clone(),
+                skip_silence: self.skip_silence,
+            },
             speakers: self.speakers,
         };
         let notify = self.notify(ui);
@@ -509,15 +410,8 @@ impl Transcriber {
             started: Instant::now(),
             cancel,
         });
-        self.doc = Some(Doc {
-            source: file,
-            duration: 0.0,
-            segments: Vec::new(),
-            names: Vec::new(),
-            embeddings: Vec::new(),
-            recognized: Vec::new(),
-            finished: false,
-        });
+        self.close_doc();
+        self.doc = Some(Doc::new(file));
     }
 
     fn header(&mut self, ui: &mut Ui<'_>) {
@@ -530,12 +424,7 @@ impl Transcriber {
             })
             .collect();
         ui.row().w_fill().gap(16).items_end().children(|ui| {
-            ui.column().gap(2).children(|ui| {
-                ui.title("Transcriber");
-                ui.text("Aufnehmen, transkribieren, Sprecher trennen – alles auf diesem Rechner")
-                    .muted()
-                    .text_sm();
-            });
+            ui.title("Transcriber");
             ui.spacer();
             ui.column().gap(4).children(|ui| {
                 ui.text("Modell").muted().text_sm();
@@ -591,7 +480,8 @@ impl Transcriber {
             }
             ui.request_repaint_after(Duration::from_millis(60));
         }
-        ui.card().w_fill().p(16).children(|ui| {
+        let busy = self.busy.is_some();
+        ui.card().w_fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().gap(16).items_center().children(|ui| {
                 match &self.recording {
                     Some(recording) => {
@@ -632,6 +522,16 @@ impl Transcriber {
                     let dialog = FileDialog::open_file().filter("Audio und Video", &AUDIO_EXTENSIONS);
                     ui.show_file_dialog("open", dialog);
                 }
+            });
+            ui.row().w_fill().gap(16).items_center().children(|ui| {
+                ui.text_input(&mut self.vocabulary)
+                    .placeholder("Namen und Fachbegriffe, z. B. Müller, Kubernetes, ISO 27001")
+                    .w_fill()
+                    .disabled(busy)
+                    .tooltip("Whisper schreibt diese Wörter dann eher richtig");
+                ui.switch(&mut self.skip_silence, "Stille überspringen")
+                    .disabled(busy)
+                    .tooltip("Pausen vorher herausschneiden: schneller, weniger erfundener Text");
             });
         });
         if let Some(path) = ui.file_dialog_result("open").and_then(|p| p.first()).cloned() {
@@ -682,24 +582,57 @@ impl Transcriber {
     }
 
     fn transcript(&mut self, ui: &mut Ui<'_>) {
-        let Some(doc) = &mut self.doc else {
+        if self.doc.is_none() {
             ui.column().fill().items_center().justify_center().children(|ui| {
-                ui.empty("Noch kein Transkript")
+                ui.empty("Kein Transkript geöffnet")
                     .icon(IconName::Mic)
-                    .description("Starte eine Aufnahme oder öffne eine Audiodatei.");
+                    .description("Starte eine Aufnahme, öffne eine Audiodatei oder wähle links eines aus dem Verlauf.");
             });
             return;
-        };
+        }
+        if ui.shortcut_pressed(Shortcut::command('f')) {
+            self.focus_search = true;
+        }
         let mut close = false;
         let mut export = false;
         let mut copy = false;
         let mut merge: Option<(usize, usize)> = None;
         let mut reassign: Option<(std::ops::Range<usize>, usize)> = None;
         let mut save_voice: Option<usize> = None;
+        let mut play_from: Option<f32> = None;
+        let mut stop_playing = false;
+        let mut start_edit: Option<(usize, String)> = None;
+        let mut finish_edit: Option<bool> = None;
+        let mut step_search: Option<isize> = None;
+
+        let doc = self.doc.as_mut().unwrap();
+        let paragraphs = doc.paragraphs();
+        let query = self.search.trim().to_lowercase();
+        let hits: Vec<usize> = if query.chars().count() >= 2 {
+            (0..paragraphs.len())
+                .filter(|&i| doc.text_of(&paragraphs[i]).to_lowercase().contains(&query))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let playing_at = self.player.as_ref().map(|p| p.position());
+        let playing = playing_at.and_then(|t| Doc::paragraph_at(&paragraphs, t));
+        // Follow the playback from paragraph to paragraph.
+        if playing.is_some() && playing != self.followed {
+            self.scroll_to = playing;
+        }
+        self.followed = playing;
+
+        let search = &mut self.search;
+        let focus_search = std::mem::take(&mut self.focus_search);
+        let editing = &mut self.editing;
+        let hit = &mut self.hit;
+        let mut scroll_to = self.scroll_to.take();
+        let loading_audio = self.pending_play.is_some();
         ui.card().w_fill().fill().p(0).children(|ui| {
             ui.row().w_fill().px(20).py(14).gap(12).items_center().children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.heading(file_name(&doc.source));
+                    ui.heading(doc.title());
                     let mut meta = clock(doc.duration);
                     if !doc.names.is_empty() {
                         let _ = write!(meta, " · {} Sprecher", doc.names.len());
@@ -710,25 +643,51 @@ impl Transcriber {
                     ui.text(meta).muted().text_sm();
                 });
                 ui.spacer();
+                let input = ui
+                    .text_input(search)
+                    .placeholder("Suchen (Strg+F)")
+                    .w(200)
+                    .response();
+                if focus_search {
+                    ui.focus(&input);
+                }
+                if input.submitted() {
+                    step_search = Some(1);
+                }
+                if !hits.is_empty() {
+                    ui.text(format_args!("{}/{}", (*hit).min(hits.len() - 1) + 1, hits.len()))
+                        .muted()
+                        .text_sm();
+                    if ui.button("").icon(IconName::ChevronUp).ghost().small().tooltip("Vorheriger Treffer").clicked() {
+                        step_search = Some(-1);
+                    }
+                    if ui.button("").icon(IconName::ChevronDown).ghost().small().tooltip("Nächster Treffer").clicked() {
+                        step_search = Some(1);
+                    }
+                } else if !query.is_empty() && query.chars().count() >= 2 {
+                    ui.text("keine Treffer").muted().text_sm();
+                }
                 let empty = doc.segments.is_empty() || !doc.finished;
-                copy = ui.button("Kopieren").icon(IconName::Copy).outline().disabled(empty).clicked();
+                copy = ui.button("").icon(IconName::Copy).outline().disabled(empty).tooltip("Kopieren").clicked();
                 export = ui.button("Exportieren…").icon(IconName::Save).outline().disabled(empty).clicked();
                 close = ui
-                    .button("Schließen")
+                    .button("")
                     .icon(IconName::Close)
                     .ghost()
                     .disabled(!doc.finished)
+                    .tooltip("Schließen")
                     .clicked();
             });
             if !doc.names.is_empty() {
                 let time = doc.speaking_time();
                 let others: Vec<String> = doc.names.clone();
+                let mut renamed = false;
                 ui.flow().w_fill().px(20).pb(12).gap(14).children(|ui| {
                     for (i, name) in doc.names.iter_mut().enumerate() {
                         ui.key(i, |ui| {
                             ui.row().gap(6).items_center().children(|ui| {
                                 speaker_dot(ui, i);
-                                ui.text_input(name).w(140).placeholder("Name");
+                                renamed |= ui.text_input(name).w(140).placeholder("Name").changed();
                                 ui.text(clock(time[i])).mono().muted().text_sm();
                                 if let Some(Some((voice, sim))) = doc.recognized.get(i) {
                                     ui.badge("erkannt").success().tooltip(format!(
@@ -762,6 +721,7 @@ impl Transcriber {
                         });
                     }
                 });
+                doc.dirty |= renamed;
             }
             ui.separator();
             if doc.segments.is_empty() {
@@ -770,19 +730,30 @@ impl Transcriber {
                 });
                 return;
             }
-            let paragraphs = doc.paragraphs();
             let doc = &*doc;
             let list = ui.list(paragraphs.len()).estimated_row_height(96).fill();
             let list = if doc.finished { list } else { list.stick_to_end() };
-            list.show(|ui, row| {
+            let list = list.show(|ui, row| {
                 let p = &paragraphs[row];
-                ui.row().w_fill().px(20).py(10).gap(16).items_start().children(|ui| {
-                    ui.column().w(64).pt(5).children(|ui| {
-                        ui.text(clock(p.start)).mono().muted().text_sm();
+                let editing_this = editing.as_ref().is_some_and(|(first, _)| *first == p.segments.start);
+                let line = ui.row().w_fill().px(20).py(10).gap(16).items_start();
+                let line = if playing == Some(row) { line.bg_muted() } else { line };
+                line.children(|ui| {
+                    ui.column().w(72).children(|ui| {
+                        let time = ui
+                            .button(clock(p.start))
+                            .icon(IconName::Play)
+                            .ghost()
+                            .small()
+                            .disabled(!doc.finished || loading_audio)
+                            .tooltip("Ab hier abspielen");
+                        if time.clicked() {
+                            play_from = Some(p.start);
+                        }
                     });
                     ui.column().w_fill().gap(4).children(|ui| {
-                        if let Some(sp) = p.speaker {
-                            ui.row().gap(8).items_center().children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if let Some(sp) = p.speaker {
                                 speaker_dot(ui, sp);
                                 let name = ui
                                     .button(doc.name(sp))
@@ -806,14 +777,71 @@ impl Transcriber {
                                     ui.badge(format_args!("überlappend: {}", names.join(", ")))
                                         .tooltip("Hier reden mehrere gleichzeitig; Text der anderen kann fehlen oder vermischt sein");
                                 }
-                            });
+                            }
+                            ui.spacer();
+                            if doc.finished && !editing_this {
+                                let edit = ui.button("").icon(IconName::Edit).ghost().small().tooltip("Text bearbeiten");
+                                if edit.clicked() {
+                                    start_edit = Some((p.segments.start, doc.text_of(p)));
+                                }
+                            }
+                        });
+                        match editing.as_mut().filter(|_| editing_this) {
+                            Some((_, text)) => {
+                                ui.text_input(text).multiline(3).max_rows(12).autofocus();
+                                ui.row().gap(8).children(|ui| {
+                                    if ui.button("Übernehmen").primary().small().clicked() {
+                                        finish_edit = Some(true);
+                                    }
+                                    if ui.button("Abbrechen").ghost().small().clicked() {
+                                        finish_edit = Some(false);
+                                    }
+                                });
+                            }
+                            None => paragraph_text(ui, doc, p, &query),
                         }
-                        ui.text(doc.text_of(p)).selectable();
                     });
                 });
             });
+            if let Some(row) = scroll_to.take() {
+                ui.scroll_to_row(&list, row);
+            }
+            if let Some(at) = playing_at {
+                ui.separator();
+                ui.row().w_fill().px(20).py(10).gap(12).items_center().children(|ui| {
+                    stop_playing = ui.button("Stopp").icon(IconName::Stop).outline().small().clicked();
+                    ui.text(format_args!("{} / {}", clock(at), clock(doc.duration))).mono().text_sm();
+                    ui.progress((at / doc.duration.max(1.0)) as f64).w_fill();
+                });
+            }
         });
+        if let Some(step) = step_search.filter(|_| !hits.is_empty()) {
+            let n = hits.len() as isize;
+            *hit = ((*hit as isize + step).rem_euclid(n)) as usize;
+            scroll_to = Some(hits[*hit]);
+        }
+        if !hits.is_empty() && *hit >= hits.len() {
+            *hit = 0;
+        }
+        self.scroll_to = scroll_to;
 
+        if let Some(edit) = start_edit {
+            self.editing = Some(edit);
+        }
+        if let Some(apply) = finish_edit {
+            if let Some((first, text)) = self.editing.take().filter(|_| apply) {
+                let doc = self.doc.as_mut().unwrap();
+                if let Some(p) = paragraphs.iter().find(|p| p.segments.start == first) {
+                    doc.edit(p.segments.clone(), &text);
+                }
+            }
+        }
+        if let Some(from) = play_from {
+            self.play(ui, from);
+        }
+        if stop_playing {
+            self.player = None;
+        }
         if let Some((from, into)) = merge {
             let doc = self.doc.as_mut().unwrap();
             let (from_name, into_name) = (doc.names[from].clone(), doc.names[into].clone());
@@ -862,9 +890,127 @@ impl Transcriber {
             }
         }
         if close {
-            self.doc = None;
+            self.close_doc();
         }
     }
+
+    /// Plays the open transcript's audio from `from` seconds, decoding it first if needed.
+    fn play(&mut self, ui: &Ui<'_>, from: f32) {
+        let Some(doc) = &self.doc else { return };
+        match &doc.audio {
+            Some(audio) => self.player = Some(Player::start(audio.clone(), from)),
+            None => {
+                let (notify, source, id) = (self.notify(ui), doc.source.clone(), doc.id.clone());
+                self.pending_play = Some(from);
+                std::thread::spawn(move || {
+                    let audio = transcribe::load_audio(&source).map(Arc::new);
+                    notify.send(Event::AudioLoaded(id, audio));
+                });
+            }
+        }
+    }
+
+    /// Saves the open transcript if it changed, then closes it.
+    fn close_doc(&mut self) {
+        self.save_doc();
+        self.player = None;
+        self.editing = None;
+        self.doc = None;
+    }
+
+    fn save_doc(&mut self) {
+        let Some(doc) = self.doc.as_mut().filter(|d| d.dirty && d.finished && !d.segments.is_empty()) else {
+            return;
+        };
+        match doc::save(doc) {
+            Ok(()) => {
+                doc.dirty = false;
+                self.history = doc::history();
+            }
+            Err(e) => self.error = Some(format!("Verlauf speichern: {e:#}")),
+        }
+    }
+
+    /// The history of transcripts, newest first; a click opens one.
+    fn sidebar(&mut self, ui: &mut Ui<'_>) {
+        let busy = self.busy.is_some();
+        let mut open: Option<String> = None;
+        let mut delete: Option<String> = None;
+        let mut current = self.doc.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+        ui.column().w(260).h_fill().p(16).gap(6).bg_muted().children(|ui| {
+            ui.text("Verlauf").font_weight(FontWeight::SEMIBOLD);
+            if self.history.is_empty() {
+                ui.text("Fertige Transkripte erscheinen hier.").muted().text_sm();
+            }
+            ui.scroll().fill().gap(2).children(|ui| {
+                for entry in &self.history {
+                    ui.key(&entry.id, |ui| {
+                        let item = ui
+                            .sidebar_item(&mut current, entry.id.clone(), &entry.title)
+                            .badge(clock(entry.duration))
+                            .disabled(busy)
+                            .response();
+                        if item.clicked() {
+                            open = Some(entry.id.clone());
+                        }
+                        ui.context_menu(&item).children(|ui| {
+                            if ui.menu_item("Aus dem Verlauf löschen").icon(IconName::Trash).danger().clicked() {
+                                delete = Some(entry.id.clone());
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        if let Some(id) = open.filter(|id| self.doc.as_ref().is_none_or(|d| &d.id != id)) {
+            self.close_doc();
+            match doc::load(&id) {
+                Ok(doc) => self.doc = Some(doc),
+                Err(e) => self.error = Some(format!("Verlauf laden: {e:#}")),
+            }
+        }
+        if let Some(id) = delete {
+            if self.doc.as_ref().is_some_and(|d| d.id == id) {
+                self.player = None;
+                self.doc = None;
+            }
+            match doc::delete(&id) {
+                Ok(()) => self.history = doc::history(),
+                Err(e) => self.error = Some(format!("Löschen: {e:#}")),
+            }
+        }
+    }
+}
+
+/// A paragraph's text, words Whisper was unsure of shaded and search hits marked.
+fn paragraph_text(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, query: &str) {
+    let unsure = Color::hex(0xF59E0B).alpha(0.25);
+    let found = Color::hex(0xFACC15).alpha(0.55);
+    let matches = |text: &str| query.chars().count() >= 2 && text.to_lowercase().contains(query);
+    ui.rich_text::<()>(|t| {
+        let mut first = true;
+        for s in &doc.segments[paragraph.segments.clone()] {
+            let words: Vec<(&str, f32)> = if s.words.is_empty() {
+                vec![(s.text.as_str(), 1.0)]
+            } else {
+                s.words.iter().map(|w| (w.text.as_str(), w.probability)).collect()
+            };
+            for (word, probability) in words {
+                if !first && !word.starts_with([',', '.', '?', '!', ':', ';']) {
+                    t.text(" ");
+                }
+                first = false;
+                if matches(word) {
+                    t.text(word).bg(found).font_bold();
+                } else if probability < UNSURE_WORD {
+                    t.text(word).bg(unsure);
+                } else {
+                    t.text(word);
+                }
+            }
+        }
+    })
+    .selectable();
 }
 
 /// A labelled progress bar, or `waiting` in its place while a step reports no progress yet.
@@ -1042,6 +1188,7 @@ fn file_name(path: &Path) -> String {
 impl App for Transcriber {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.handle_events(ui);
+        self.save_settings();
         if let Some(path) = self.open_at_start.take() {
             self.start_transcription(ui, path);
         }
@@ -1052,23 +1199,44 @@ impl App for Transcriber {
             }
         }
         self.voices_dialog(ui);
-        ui.column().fill().p(24).gap(16).children(|ui| {
-            self.header(ui);
-            self.model_notice(ui);
-            self.controls(ui);
-            self.transcript(ui);
+        ui.row().fill().items_stretch().children(|ui| {
+            self.sidebar(ui);
+            ui.column().fill().p(24).gap(16).children(|ui| {
+                self.header(ui);
+                self.model_notice(ui);
+                self.controls(ui);
+                self.transcript(ui);
+            });
         });
+        // Save a changed transcript a second after it changed, so typing a name saves once.
+        if self.player.as_ref().is_some_and(Player::finished) {
+            self.player = None;
+        }
+        if self.player.is_some() {
+            ui.request_repaint_after(Duration::from_millis(100));
+        }
+        let dirty = self.doc.as_ref().is_some_and(|d| d.dirty);
+        if dirty {
+            if self.changed_at.elapsed() >= Duration::from_secs(1) {
+                self.save_doc();
+            } else {
+                ui.request_repaint_after(Duration::from_millis(1100));
+            }
+        } else {
+            self.changed_at = Instant::now();
+        }
     }
 }
 
 fn main() -> Result<(), cpui::Error> {
-    let options = Options::new("Transcriber").size(1040, 780).min_size(760, 560);
+    let options = Options::new("Transcriber").size(1320, 860).min_size(1080, 600);
     cpui::run(options, Transcriber::default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transcribe::Segment;
 
     /// Renders a transcription in progress to `TRANSCRIBER_SNAPSHOT` (a PPM file); run with
     /// `--ignored`.
@@ -1107,6 +1275,7 @@ mod tests {
             embeddings: Vec::new(),
             recognized: Vec::new(),
             finished: false,
+            ..Doc::default()
         });
         let mut target = cpui::Offscreen::new(1040.0, 780.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
@@ -1125,6 +1294,7 @@ mod tests {
 #[cfg(test)]
 mod finished_tests {
     use super::*;
+    use transcribe::Segment;
 
     /// Renders a finished transcript with an uncertain paragraph to `TRANSCRIBER_SNAPSHOT`;
     /// run with `--ignored`.
@@ -1151,6 +1321,17 @@ mod finished_tests {
                     speaker: Some(*sp),
                     probabilities,
                     overlap: (i == 2).then_some(0),
+                    words: t
+                        .split(' ')
+                        .enumerate()
+                        .map(|(k, w)| transcribe::Word {
+                            start: i as f32 * 21.0 + k as f32 * 0.5,
+                            end: i as f32 * 21.0 + k as f32 * 0.5 + 0.4,
+                            text: w.into(),
+                            // "Buchhaltung" and "Plan." were hard to make out.
+                            probability: if w.starts_with("Buchhaltung") || w == "Plan." { 0.2 } else { 0.9 },
+                        })
+                        .collect(),
                     ..Segment::default()
                 }
             })
@@ -1163,8 +1344,10 @@ mod finished_tests {
             embeddings: Vec::new(),
             recognized: vec![Some(("Anna".into(), 0.71)), None, None],
             finished: true,
+            ..Doc::default()
         });
-        let mut target = cpui::Offscreen::new(1040.0, 700.0, 1.0).unwrap();
+        app.search = "frankreich".into();
+        let mut target = cpui::Offscreen::new(1320.0, 760.0, 1.0).unwrap();
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         for _ in 0..3 {
             ctx.frame(&mut target, &mut app);

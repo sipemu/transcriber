@@ -13,13 +13,13 @@ use crate::transcribe::Segment;
 
 /// Segments shorter than this carry too little voice for a reliable embedding.
 const MIN_EMBEDDING_SECONDS: f32 = 1.0;
-/// Clusters whose mean embeddings are at least this similar (cosine) are one speaker. On a
-/// 54-minute meeting of five people, sherpa split into 60 clusters; every value from 0.65 to 0.8
-/// left the right five, 0.6 left three.
-pub const MERGE_SIMILARITY: f32 = 0.72;
-/// A cluster with less speech than this share of the total is folded into the others. Two of the
-/// five people above spoke two minutes each (4 %); 3 % already dropped them.
-const MIN_SPEAKER_SHARE: f32 = 0.01;
+/// Clusters whose mean embeddings are at least this similar (cosine) are one speaker, and a
+/// cluster with less speech than `MIN_SPEAKER_SHARE` of the total is folded into the others.
+/// Chosen on seven meetings of known speaker count (one German with five people, six English
+/// AMI meetings with four, single room microphone): this pair found the right count in four
+/// and was one off in the other three; 0.72 with 1 % was right in one.
+pub const MERGE_SIMILARITY: f32 = 0.70;
+const MIN_SPEAKER_SHARE: f32 = 0.02;
 /// Softmax temperature turning cosine similarities into probabilities.
 const TEMPERATURE: f32 = 0.05;
 /// Assignments less probable than this are marked as uncertain.
@@ -87,6 +87,16 @@ fn normalized(mut v: Vec<f32>) -> Vec<f32> {
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-9);
     v.iter_mut().for_each(|x| *x /= norm);
     v
+}
+
+/// The normalized mean of the embeddings there are, or `None` without any.
+pub fn mean_embedding(embeddings: &[Option<Vec<f32>>]) -> Option<Vec<f32>> {
+    let mut sum: Option<Vec<f32>> = None;
+    for e in embeddings.iter().flatten() {
+        let s = sum.get_or_insert_with(|| vec![0.0; e.len()]);
+        s.iter_mut().zip(e).for_each(|(a, b)| *a += b);
+    }
+    sum.map(normalized)
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -260,6 +270,66 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    /// German unless `TRANSCRIBER_LANG` names another language.
+    fn de() -> crate::transcribe::Decode {
+        let language = match std::env::var("TRANSCRIBER_LANG").as_deref() {
+            Ok("en") => "en",
+            _ => "de",
+        };
+        crate::transcribe::Decode { language: Some(language), skip_silence: true, ..Default::default() }
+    }
+
+    /// Reads a cache written by `tune_on_recording`.
+    fn read_cache(path: &str) -> (Vec<Segment>, Vec<Option<Vec<f32>>>) {
+        let mut segments = Vec::new();
+        let mut embeddings = Vec::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let f: Vec<&str> = line.splitn(4, ' ').collect();
+            let speaker: i64 = f[2].parse().unwrap();
+            segments.push(Segment {
+                start: f[0].parse().unwrap(),
+                end: f[1].parse().unwrap(),
+                speaker: (speaker >= 0).then_some(speaker as usize),
+                ..Segment::default()
+            });
+            embeddings.push(
+                (!f[3].is_empty()).then(|| f[3].split(',').map(|x| x.parse().unwrap()).collect::<Vec<f32>>()),
+            );
+        }
+        (segments, embeddings)
+    }
+
+    /// Counts the speakers each setting finds in several cached recordings of known speaker
+    /// count, given as `TRANSCRIBER_EVAL=cache:count,cache:count`; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn compare_settings() {
+        let cases: Vec<(String, usize)> = std::env::var("TRANSCRIBER_EVAL")
+            .unwrap()
+            .split(',')
+            .map(|c| {
+                let (path, n) = c.rsplit_once(':').unwrap();
+                (path.to_string(), n.parse().unwrap())
+            })
+            .collect();
+        let data: Vec<_> = cases.iter().map(|(p, n)| (read_cache(p), *n)).collect();
+        for share in [0.01, 0.015, 0.02, 0.025, 0.03] {
+            for merge in [0.62, 0.65, 0.68, 0.7, 0.72, 0.75] {
+                let mut found = Vec::new();
+                let mut exact = 0;
+                let mut error = 0;
+                for ((segments, embeddings), truth) in &data {
+                    let mut s = segments.clone();
+                    let n = refine_with(&mut s, embeddings, false, merge, share);
+                    exact += (n == *truth) as usize;
+                    error += n.abs_diff(*truth);
+                    found.push(n.to_string());
+                }
+                println!("share {share:.3} merge {merge:.2}: exact {exact}/{} off {error}  [{}]", data.len(), found.join(" "));
+            }
+        }
+    }
+
     /// Runs the whole speaker search on `TRANSCRIBER_SAMPLE` once, caches the result in
     /// `TRANSCRIBER_CACHE` and prints how many speakers each setting leaves; run with
     /// `--ignored`.
@@ -278,7 +348,7 @@ mod tests {
             };
             let cancel = Arc::new(AtomicBool::new(false));
             let engine = crate::transcribe::Engine::default();
-            let mut segments = engine.transcribe(&audio, model, Some("de"), &cancel, callbacks).unwrap();
+            let mut segments = engine.transcribe(&audio, model, &de(), &cancel, callbacks).unwrap();
             crate::diarize::ensure_models(|_| {}).unwrap();
             let turns = crate::diarize::diarize(&audio, None, |_| {}).unwrap();
             for s in &mut segments {

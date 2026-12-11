@@ -17,8 +17,10 @@ pub struct Model {
     pub size_mb: u32,
 }
 
-pub const MODELS: [Model; 6] = [
+pub const MODELS: [Model; 8] = [
     Model { name: "large-v3-turbo (q5, empfohlen)", file: "ggml-large-v3-turbo-q5_0.bin", size_mb: 547 },
+    Model { name: "large-v3 (q5, genauer)", file: "ggml-large-v3-q5_0.bin", size_mb: 1080 },
+    Model { name: "large-v3 (am genauesten)", file: "ggml-large-v3.bin", size_mb: 3100 },
     Model { name: "large-v3-turbo", file: "ggml-large-v3-turbo.bin", size_mb: 1620 },
     Model { name: "medium", file: "ggml-medium.bin", size_mb: 1530 },
     Model { name: "small", file: "ggml-small.bin", size_mb: 488 },
@@ -39,6 +41,85 @@ impl Model {
         let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", self.file);
         download(&url, &self.path(), progress)
     }
+}
+
+const VAD_FILE: &str = "ggml-silero-v5.1.2.bin";
+
+/// The Silero model whisper.cpp uses to skip silence; downloaded on first use (under 1 MB).
+pub fn vad_model() -> Result<PathBuf> {
+    let path = data_dir().join("models").join(VAD_FILE);
+    if !path.is_file() {
+        let url = format!("https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD_FILE}");
+        download(&url, &path, |_| {})?;
+    }
+    Ok(path)
+}
+
+/// Silence put between the speech pieces handed to Whisper, so words of two pieces stay apart.
+const PIECE_GAP_SECONDS: f32 = 0.2;
+
+/// Where the speech pieces handed to Whisper lie in the original audio. whisper.cpp maps its
+/// own VAD back to the original times only in `whisper_full`, which whisper-rs' state-based
+/// `full` does not call, so the app cuts out the speech and maps the times itself.
+#[derive(Clone, Debug, Default)]
+struct SpeechMap {
+    /// Start in the shortened audio, start in the original, length; all in seconds.
+    pieces: Vec<(f32, f32, f32)>,
+}
+
+impl SpeechMap {
+    fn to_original(&self, t: f32) -> f32 {
+        let i = self.pieces.partition_point(|p| p.0 <= t).saturating_sub(1);
+        match self.pieces.get(i) {
+            Some(&(at, original, length)) => original + (t - at).clamp(0.0, length),
+            None => t,
+        }
+    }
+}
+
+/// The speech of `audio` with the pauses cut out, and where each piece came from.
+fn cut_silence(audio: &[f32], vad_model: &Path) -> Result<(Vec<f32>, SpeechMap)> {
+    let mut ctx_params = whisper_rs::WhisperVadContextParams::new();
+    ctx_params.set_n_threads(4);
+    ctx_params.set_use_gpu(false);
+    let mut ctx = whisper_rs::WhisperVadContext::new(
+        vad_model.to_str().context("Pfad ist kein UTF-8")?,
+        ctx_params,
+    )
+    .context("VAD-Modell konnte nicht geladen werden")?;
+    let mut params = whisper_rs::WhisperVadParams::new();
+    // Pauses within a sentence stay; only longer silence is cut.
+    params.set_min_silence_duration(500);
+    params.set_speech_pad(200);
+    let segments = ctx.segments_from_samples(params, audio).context("VAD fehlgeschlagen")?;
+    let gap = vec![0.0f32; (PIECE_GAP_SECONDS * 16_000.0) as usize];
+    let mut speech = Vec::new();
+    let mut map = SpeechMap::default();
+    for s in segments {
+        let from = ((s.start / 100.0 * 16_000.0) as usize).min(audio.len());
+        let to = ((s.end / 100.0 * 16_000.0) as usize).min(audio.len());
+        if to <= from {
+            continue;
+        }
+        if !speech.is_empty() {
+            speech.extend_from_slice(&gap);
+        }
+        let at = speech.len() as f32 / 16_000.0;
+        map.pieces.push((at, from as f32 / 16_000.0, (to - from) as f32 / 16_000.0));
+        speech.extend_from_slice(&audio[from..to]);
+    }
+    Ok((speech, map))
+}
+
+/// How to decode speech.
+#[derive(Clone, Debug, Default)]
+pub struct Decode {
+    /// ISO code such as "de", or `None` to detect the language.
+    pub language: Option<&'static str>,
+    /// Names and terms that occur, given to Whisper as context; empty for none.
+    pub vocabulary: String,
+    /// Skip silence before decoding; avoids text made up in pauses.
+    pub skip_silence: bool,
 }
 
 /// Decodes any audio or video file to 16 kHz mono f32 with ffmpeg.
@@ -62,14 +143,17 @@ pub fn load_audio(path: &Path) -> Result<Vec<f32>> {
 }
 
 /// A word with its time in seconds; punctuation belongs to the word before it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Word {
     pub start: f32,
     pub end: f32,
     pub text: String,
+    /// The lowest probability Whisper gave any of the word's tokens.
+    pub probability: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Segment {
     /// Start and end in seconds.
     pub start: f32,
@@ -103,7 +187,7 @@ impl Engine {
         &self,
         audio: &[f32],
         model: Model,
-        language: Option<&str>,
+        decode: &Decode,
         cancel: &Arc<AtomicBool>,
         mut callbacks: Callbacks,
     ) -> Result<Vec<Segment>> {
@@ -127,7 +211,22 @@ impl Engine {
         // Greedy decoding: beam search is several times slower on the CPU and did not finish two
         // minutes of audio in ten minutes on Vulkan (whisper-rs 0.16).
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 5 });
-        params.set_language(Some(language.unwrap_or("auto")));
+        params.set_language(Some(decode.language.unwrap_or("auto")));
+        let vocabulary = decode.vocabulary.trim();
+        if !vocabulary.is_empty() {
+            // Whisper continues the style of its prompt, so a sentence suits better than a list.
+            params.set_initial_prompt(&format!("Im Gespräch kommen vor: {vocabulary}."));
+        }
+        let (shortened, map) = if decode.skip_silence {
+            let (speech, map) = cut_silence(audio, &vad_model()?)?;
+            (Some(speech), map)
+        } else {
+            (None, SpeechMap::default())
+        };
+        let input = shortened.as_deref().unwrap_or(audio);
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(12);
         params.set_n_threads(threads as i32);
         params.set_print_special(false);
@@ -143,12 +242,13 @@ impl Engine {
         progress(0);
         params.set_progress_callback_safe(move |p: i32| progress(p));
         let mut on_segment = callbacks.segment;
+        let live_map = map.clone();
         params.set_segment_callback_safe(move |s: whisper_rs::SegmentCallbackData| {
             let text = s.text.trim();
             if !text.is_empty() {
                 on_segment(Segment {
-                    start: s.start_timestamp as f32 / 100.0,
-                    end: s.end_timestamp as f32 / 100.0,
+                    start: live_map.to_original(s.start_timestamp as f32 / 100.0),
+                    end: live_map.to_original(s.end_timestamp as f32 / 100.0),
                     text: text.to_string(),
                     ..Segment::default()
                 });
@@ -156,7 +256,8 @@ impl Engine {
         });
 
         // whisper-rs 0.16's `set_abort_callback_safe` casts its boxed closure to the wrong type
-        // and aborts at once, so the flag is handed to the raw callback instead.
+        // and aborts at once, so the flag is handed to the raw callback instead. Reported as
+        // https://codeberg.org/tazz4843/whisper-rs/issues/277, fixed by pull request 278.
         unsafe extern "C" fn should_abort(flag: *mut std::ffi::c_void) -> bool {
             unsafe { (*(flag as *const AtomicBool)).load(Ordering::Relaxed) }
         }
@@ -166,7 +267,7 @@ impl Engine {
             params.set_abort_callback_user_data(Arc::as_ptr(cancel) as *mut std::ffi::c_void);
         }
 
-        let result = state.full(params, audio);
+        let result = state.full(params, input);
         if cancel.load(Ordering::Relaxed) {
             bail!("Abgebrochen");
         }
@@ -175,10 +276,13 @@ impl Engine {
         Ok(state
             .as_iter()
             .map(|s| Segment {
-                start: s.start_timestamp() as f32 / 100.0,
-                end: s.end_timestamp() as f32 / 100.0,
+                start: map.to_original(s.start_timestamp() as f32 / 100.0),
+                end: map.to_original(s.end_timestamp() as f32 / 100.0),
                 text: s.to_str_lossy().map(|t| t.trim().to_string()).unwrap_or_default(),
-                words: words(&s, eot),
+                words: words(&s, eot)
+                    .into_iter()
+                    .map(|w| Word { start: map.to_original(w.start), end: map.to_original(w.end), ..w })
+                    .collect(),
                 ..Segment::default()
             })
             .filter(|s| !s.text.is_empty())
@@ -189,7 +293,7 @@ impl Engine {
 /// The words of a segment from its tokens. A token starting with a space starts a word; the
 /// bytes of a word are joined before decoding, as a token may hold half of a character.
 fn words(segment: &whisper_rs::WhisperSegment<'_>, eot: i32) -> Vec<Word> {
-    let mut words: Vec<(f32, f32, Vec<u8>)> = Vec::new();
+    let mut words: Vec<(f32, f32, Vec<u8>, f32)> = Vec::new();
     for i in 0..segment.n_tokens() {
         let Some(token) = segment.get_token(i) else { continue };
         let data = token.token_data();
@@ -202,16 +306,18 @@ fn words(segment: &whisper_rs::WhisperSegment<'_>, eot: i32) -> Vec<Word> {
             Some(word) if !bytes.starts_with(b" ") => {
                 word.1 = end;
                 word.2.extend_from_slice(bytes);
+                word.3 = word.3.min(data.p);
             }
-            _ => words.push((start, end, bytes.to_vec())),
+            _ => words.push((start, end, bytes.to_vec(), data.p)),
         }
     }
     words
         .into_iter()
-        .map(|(start, end, bytes)| Word {
+        .map(|(start, end, bytes, probability)| Word {
             start,
             end,
             text: String::from_utf8_lossy(&bytes).trim().to_string(),
+            probability,
         })
         .filter(|w| !w.text.is_empty())
         .collect()
@@ -244,6 +350,16 @@ pub fn clock(seconds: f32) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn maps_times_back_to_the_original() {
+        // Speech at 10-12 s and 20-23 s, joined with a 0.2 s gap.
+        let map = SpeechMap { pieces: vec![(0.0, 10.0, 2.0), (2.2, 20.0, 3.0)] };
+        assert_eq!(map.to_original(1.0), 11.0);
+        assert_eq!(map.to_original(2.1), 12.0);
+        assert_eq!(map.to_original(2.7), 20.5);
+        assert_eq!(SpeechMap::default().to_original(4.0), 4.0);
+    }
+
     /// Times `TRANSCRIBER_MODEL` (a file name) on `TRANSCRIBER_SAMPLE`; run with `--ignored`.
     #[test]
     #[ignore]
@@ -258,10 +374,18 @@ mod tests {
             progress: Box::new(|_| {}),
             segment: Box::new(|_| {}),
         };
+        let decode = Decode {
+            language: Some("de"),
+            skip_silence: std::env::var("TRANSCRIBER_VAD").is_ok(),
+            ..Decode::default()
+        };
         let started = std::time::Instant::now();
-        let segments = Engine::default().transcribe(&audio, model, Some("de"), &cancel, callbacks).unwrap();
+        let segments = Engine::default().transcribe(&audio, model, &decode, &cancel, callbacks).unwrap();
         let seconds = audio.len() as f32 / 16_000.0;
         let took = started.elapsed().as_secs_f32();
         println!("{file}: {seconds:.0} s audio in {took:.1} s ({:.1}x realtime), {} segments", seconds / took, segments.len());
+        for s in segments.iter().step_by(segments.len().max(5) / 5) {
+            println!("  {:7.2} {:7.2} {}", s.start, s.end, s.text.chars().take(30).collect::<String>());
+        }
     }
 }

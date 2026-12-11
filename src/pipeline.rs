@@ -8,9 +8,9 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 
 use crate::{diarize, speakers, voices};
-use crate::transcribe::{Callbacks, Engine, Model, Segment, load_audio};
+use crate::transcribe::{Callbacks, Decode, Engine, Model, Segment, load_audio};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Speakers {
     Off,
     Auto,
@@ -19,8 +19,7 @@ pub enum Speakers {
 
 pub struct Settings {
     pub model: Model,
-    /// ISO code such as "de", or `None` to detect the language.
-    pub language: Option<&'static str>,
+    pub decode: Decode,
     pub speakers: Speakers,
 }
 
@@ -96,7 +95,7 @@ pub fn run(
         }),
     };
     let mut segments =
-        engine.transcribe(&audio, settings.model, settings.language, cancel, callbacks)?;
+        engine.transcribe(&audio, settings.model, &settings.decode, cancel, callbacks)?;
 
     let mut speakers = 0;
     let mut speaker_error = None;
@@ -166,7 +165,7 @@ mod tests {
         if !model.is_downloaded() {
             model.download(|_| {}).unwrap();
         }
-        let settings = Settings { model, language: None, speakers };
+        let settings = Settings { model, decode: Decode::default(), speakers };
         let cancel = Arc::new(AtomicBool::new(false));
         let started = std::time::Instant::now();
         let t = run(Path::new(&sample), settings, &Engine::default(), &cancel, |_| {}).unwrap();
