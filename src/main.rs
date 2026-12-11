@@ -332,11 +332,12 @@ impl Default for Transcriber {
         let (sender, events) = channel();
         let saved = settings::load();
         // The saved model, else the best one already downloaded, else the recommended one.
-        let model = MODELS
+        let all = transcribe::models();
+        let model = all
             .iter()
             .copied()
             .find(|m| m.file == saved.model)
-            .or_else(|| MODELS.iter().copied().find(Model::is_downloaded))
+            .or_else(|| all.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
         let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
         let (saved_llm, saved_key, saved_gpu) = (saved.llm, saved.api_key.clone(), saved.gpu_speakers);
@@ -774,7 +775,7 @@ impl Transcriber {
 
     fn header(&mut self, ui: &mut Ui<'_>) {
         let locked = self.busy.is_some() || self.download.is_some() || self.recording.is_some();
-        let models: Vec<(Model, String)> = MODELS
+        let models: Vec<(Model, String)> = transcribe::models()
             .iter()
             .map(|m| {
                 let mark = if m.is_downloaded() { "" } else { "  ↓" };
@@ -855,6 +856,18 @@ impl Transcriber {
                     .description("Größere Modelle sind genauer und langsamer; ↓ wird beim ersten Mal geladen.")
                     .children(|ui| {
                         ui.select(&mut self.model, &models).w_fill().disabled(locked);
+                    });
+                let folder = data_dir().join("models");
+                ui.field("Eigene Modelle und Installation ohne Internet")
+                    .description(format!(
+                        "Whisper-Modelle (ggml-*.bin) in {} ablegen; sie erscheinen danach in der Auswahl. Ohne Internet die Dateien von einem anderen Rechner dorthin kopieren.",
+                        folder.display()
+                    ))
+                    .children(|ui| {
+                        if ui.button("Ordner öffnen").icon(IconName::FolderOpen).outline().small().clicked() {
+                            let _ = std::fs::create_dir_all(&folder);
+                            let _ = std::process::Command::new("xdg-open").arg(&folder).spawn();
+                        }
                     });
                 ui.switch(&mut self.skip_silence, "Stille überspringen")
                     .disabled(self.busy.is_some())

@@ -82,7 +82,8 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
         let url = format!(
             "https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}/llama-{LLAMA_BUILD}-bin-ubuntu-vulkan-x64.tar.gz"
         );
-        download(&url, &archive, |_| {})?;
+        let sha = "40233e459624654c2d05cc4e43df51c3072be4ac255e3d83e69380fe1a2708b0";
+        download(&url, &archive, Some(sha), |_| {})?;
         let ok = Command::new("tar").arg("xzf").arg(&archive).arg("-C").arg(llm_dir()).status()?.success();
         let _ = std::fs::remove_file(&archive);
         if !ok || !server_path().is_file() {
@@ -91,7 +92,8 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
     }
     let model = llm_dir().join(MODEL_FILE);
     if !model.is_file() {
-        download(MODEL_URL, &model, |f| status(format!("Sprachmodell wird geladen ({:.0} %)…", f * 100.0)))?;
+        let sha = "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423";
+        download(MODEL_URL, &model, Some(sha), |f| status(format!("Sprachmodell wird geladen ({:.0} %)…", f * 100.0)))?;
     }
     let mut server = SERVER.lock().unwrap();
     if let Some((child, port)) = server.as_mut() {

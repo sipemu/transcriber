@@ -56,7 +56,8 @@ pub fn embedding_model() -> PathBuf {
 pub fn ensure_models(mut progress: impl FnMut(f32)) -> Result<()> {
     if !segmentation_model().is_file() {
         let archive = models_dir().join("segmentation.tar.bz2");
-        download(SEGMENTATION_URL, &archive, |f| progress(f * 0.2))?;
+        let sha = "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488";
+        download(SEGMENTATION_URL, &archive, Some(sha), |f| progress(f * 0.2))?;
         let status = Command::new("tar")
             .arg("-xjf")
             .arg(&archive)
@@ -73,7 +74,8 @@ pub fn ensure_models(mut progress: impl FnMut(f32)) -> Result<()> {
         let url = format!(
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/{EMBEDDING_FILE}"
         );
-        download(&url, &embedding_model(), |f| progress(0.2 + f * 0.8))?;
+        let sha = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b";
+        download(&url, &embedding_model(), Some(sha), |f| progress(0.2 + f * 0.8))?;
     }
     Ok(())
 }

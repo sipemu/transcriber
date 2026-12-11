@@ -15,18 +15,41 @@ pub struct Model {
     pub name: &'static str,
     pub file: &'static str,
     pub size_mb: u32,
+    /// SHA256 of the file from Hugging Face; `None` for models placed in the folder by hand.
+    pub sha256: Option<&'static str>,
 }
 
 pub const MODELS: [Model; 8] = [
-    Model { name: "large-v3-turbo (q5, empfohlen)", file: "ggml-large-v3-turbo-q5_0.bin", size_mb: 547 },
-    Model { name: "large-v3 (q5, genauer)", file: "ggml-large-v3-q5_0.bin", size_mb: 1080 },
-    Model { name: "large-v3 (am genauesten)", file: "ggml-large-v3.bin", size_mb: 3100 },
-    Model { name: "large-v3-turbo", file: "ggml-large-v3-turbo.bin", size_mb: 1620 },
-    Model { name: "medium", file: "ggml-medium.bin", size_mb: 1530 },
-    Model { name: "small", file: "ggml-small.bin", size_mb: 488 },
-    Model { name: "base", file: "ggml-base.bin", size_mb: 148 },
-    Model { name: "tiny", file: "ggml-tiny.bin", size_mb: 78 },
+    Model { name: "large-v3-turbo (q5, empfohlen)", file: "ggml-large-v3-turbo-q5_0.bin", size_mb: 547, sha256: Some("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2") },
+    Model { name: "large-v3 (q5, genauer)", file: "ggml-large-v3-q5_0.bin", size_mb: 1080, sha256: Some("d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1") },
+    Model { name: "large-v3 (am genauesten)", file: "ggml-large-v3.bin", size_mb: 3100, sha256: Some("64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2") },
+    Model { name: "large-v3-turbo", file: "ggml-large-v3-turbo.bin", size_mb: 1620, sha256: Some("1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69") },
+    Model { name: "medium", file: "ggml-medium.bin", size_mb: 1530, sha256: Some("6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208") },
+    Model { name: "small", file: "ggml-small.bin", size_mb: 488, sha256: Some("1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b") },
+    Model { name: "base", file: "ggml-base.bin", size_mb: 148, sha256: Some("60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe") },
+    Model { name: "tiny", file: "ggml-tiny.bin", size_mb: 78, sha256: Some("be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21") },
 ];
+
+/// The built-in models, then any other `ggml-*.bin` placed in the models folder by hand.
+pub fn models() -> Vec<Model> {
+    let mut models = MODELS.to_vec();
+    let Ok(entries) = std::fs::read_dir(data_dir().join("models")) else { return models };
+    let mut own: Vec<(String, u64)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.metadata().ok()?.len())))
+        .filter(|(name, _)| name.starts_with("ggml-") && name.ends_with(".bin") && !name.contains("silero"))
+        .filter(|(name, _)| !MODELS.iter().any(|m| m.file == name))
+        .collect();
+    own.sort();
+    for (file, bytes) in own {
+        let stem = file.trim_start_matches("ggml-").trim_end_matches(".bin");
+        // A few names for the whole run of the app.
+        let name: &'static str = Box::leak(format!("{stem} (eigenes Modell)").into_boxed_str());
+        let file: &'static str = Box::leak(file.into_boxed_str());
+        models.push(Model { name, file, size_mb: (bytes / 1_000_000) as u32, sha256: None });
+    }
+    models
+}
 
 impl Model {
     pub fn path(&self) -> PathBuf {
@@ -39,7 +62,7 @@ impl Model {
 
     pub fn download(&self, progress: impl FnMut(f32)) -> Result<()> {
         let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", self.file);
-        download(&url, &self.path(), progress)
+        download(&url, &self.path(), self.sha256, progress)
     }
 }
 
@@ -50,7 +73,7 @@ pub fn vad_model() -> Result<PathBuf> {
     let path = data_dir().join("models").join(VAD_FILE);
     if !path.is_file() {
         let url = format!("https://huggingface.co/ggml-org/whisper-vad/resolve/main/{VAD_FILE}");
-        download(&url, &path, |_| {})?;
+        download(&url, &path, Some("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"), |_| {})?;
     }
     Ok(path)
 }

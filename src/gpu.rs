@@ -17,13 +17,14 @@ const SHERPA_GPU: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.9/sherpa-onnx-v1.12.9-linux-x64-gpu.tar.bz2";
 const SHERPA_DIR: &str = "sherpa-onnx-v1.12.9-linux-x64-gpu";
 
-/// NVIDIA's CUDA 11 libraries from PyPI, each with the folder its library lands in.
-const WHEELS: [(&str, &str); 5] = [
-    ("https://files.pythonhosted.org/packages/45/3e/84db02be49fe6d6df6e42f69fd64501c22d0f9ada9c9877f885612085d20/nvidia_cuda_runtime_cu11-11.8.89-py3-none-manylinux1_x86_64.whl", "cuda_runtime"),
-    ("https://files.pythonhosted.org/packages/46/be/c222e33e60d28ecd496a46fc4d78ccae0ee28e1fd7dc705b6288b4cad27e/nvidia_cublas_cu11-11.11.3.6-py3-none-manylinux1_x86_64.whl", "cublas"),
-    ("https://files.pythonhosted.org/packages/74/79/b912a77e38e41f15a0581a59f5c3548d1ddfdda3225936fb67c342719e7a/nvidia_cufft_cu11-10.9.0.58-py3-none-manylinux1_x86_64.whl", "cufft"),
-    ("https://files.pythonhosted.org/packages/49/28/c47f8e2439ddbcbeae3cf74d43ed572b651d630ea72863d5357f3759eb66/nvidia_curand_cu11-10.3.0.86-py3-none-manylinux1_x86_64.whl", "curand"),
-    ("https://files.pythonhosted.org/packages/85/2d/3f083fcff1c302119f48e7b30a5f7b23db793f262f900943a9eb456b9e4d/nvidia_cudnn_cu11-8.9.6.50-py3-none-manylinux1_x86_64.whl", "cudnn"),
+/// NVIDIA's CUDA 11 libraries from PyPI, each with the folder its library lands in and the
+/// SHA256 PyPI lists for it.
+const WHEELS: [(&str, &str, &str); 5] = [
+    ("https://files.pythonhosted.org/packages/45/3e/84db02be49fe6d6df6e42f69fd64501c22d0f9ada9c9877f885612085d20/nvidia_cuda_runtime_cu11-11.8.89-py3-none-manylinux1_x86_64.whl", "cuda_runtime", "f587bd726eb2f7612cf77ce38a2c1e65cf23251ff49437f6161ce0d647f64f7c"),
+    ("https://files.pythonhosted.org/packages/46/be/c222e33e60d28ecd496a46fc4d78ccae0ee28e1fd7dc705b6288b4cad27e/nvidia_cublas_cu11-11.11.3.6-py3-none-manylinux1_x86_64.whl", "cublas", "39fb40e8f486dd8a2ddb8fdeefe1d5b28f5b99df01c87ab3676f057a74a5a6f3"),
+    ("https://files.pythonhosted.org/packages/74/79/b912a77e38e41f15a0581a59f5c3548d1ddfdda3225936fb67c342719e7a/nvidia_cufft_cu11-10.9.0.58-py3-none-manylinux1_x86_64.whl", "cufft", "222f9da70c80384632fd6035e4c3f16762d64ea7a843829cb278f98b3cb7dd81"),
+    ("https://files.pythonhosted.org/packages/49/28/c47f8e2439ddbcbeae3cf74d43ed572b651d630ea72863d5357f3759eb66/nvidia_curand_cu11-10.3.0.86-py3-none-manylinux1_x86_64.whl", "curand", "ac439548c88580269a1eb6aeb602a5aed32f0dbb20809a31d9ed7d01d77f6bf5"),
+    ("https://files.pythonhosted.org/packages/85/2d/3f083fcff1c302119f48e7b30a5f7b23db793f262f900943a9eb456b9e4d/nvidia_cudnn_cu11-8.9.6.50-py3-none-manylinux1_x86_64.whl", "cudnn", "319a8f7ca3d65139f1b69998595c7076ae0e4271a325e5dfde50a3ca31f55584"),
 ];
 
 /// About the size of all downloads, and of the unpacked libraries, for the settings.
@@ -37,7 +38,7 @@ fn gpu_dir() -> PathBuf {
 /// The folders with the GPU libraries, sherpa-onnx's first.
 fn lib_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![gpu_dir().join(SHERPA_DIR).join("lib")];
-    dirs.extend(WHEELS.iter().map(|(_, name)| gpu_dir().join("nvidia").join(name).join("lib")));
+    dirs.extend(WHEELS.iter().map(|(_, name, _)| gpu_dir().join("nvidia").join(name).join("lib")));
     dirs
 }
 
@@ -54,12 +55,12 @@ pub fn active() -> bool {
 pub fn install(mut progress: impl FnMut(f32)) -> Result<()> {
     std::fs::create_dir_all(gpu_dir())?;
     let steps = WHEELS.len() as f32 + 1.0;
-    for (i, (url, name)) in WHEELS.iter().enumerate() {
+    for (i, (url, name, sha)) in WHEELS.iter().enumerate() {
         if gpu_dir().join("nvidia").join(name).join("lib").is_dir() {
             continue;
         }
         let wheel = gpu_dir().join(format!("{name}.whl"));
-        download(url, &wheel, |f| progress((i as f32 + f) / steps))?;
+        download(url, &wheel, Some(sha), |f| progress((i as f32 + f) / steps))?;
         // A wheel is a zip file; only its libraries are needed.
         let ok = Command::new("unzip")
             .args(["-q", "-o"])
@@ -77,7 +78,8 @@ pub fn install(mut progress: impl FnMut(f32)) -> Result<()> {
     }
     if !gpu_dir().join(SHERPA_DIR).is_dir() {
         let archive = gpu_dir().join("sherpa-gpu.tar.bz2");
-        download(SHERPA_GPU, &archive, |f| progress((WHEELS.len() as f32 + f) / steps))?;
+        let sha = "bee43141fdf21f833e45a35cce935df7aa0413ba20abbc612294277dbc20b171";
+        download(SHERPA_GPU, &archive, Some(sha), |f| progress((WHEELS.len() as f32 + f) / steps))?;
         let ok = Command::new("tar").arg("xjf").arg(&archive).arg("-C").arg(gpu_dir()).status()?.success();
         let _ = std::fs::remove_file(&archive);
         if !ok {
