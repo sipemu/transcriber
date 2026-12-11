@@ -19,6 +19,7 @@ fn header(doc: &Doc) -> Vec<String> {
         lines.push(format!("Datum: {}", made.format("%d.%m.%Y %H:%M")));
     }
     lines.push(format!("Dauer: {}", clock(doc.duration)));
+    lines.extend(doc.details.lines());
     let stats = doc.statistics();
     if !stats.is_empty() {
         let people: Vec<String> = stats

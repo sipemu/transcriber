@@ -28,6 +28,8 @@ pub struct Doc {
     pub recognized: Vec<Option<(String, f32)>>,
     /// Summary, decisions and tasks written by a language model, if asked for.
     pub summary: Option<String>,
+    /// What the user wrote about the recording.
+    pub details: Details,
     /// The paragraphs in another language, if asked for.
     pub translation: Option<Translation>,
     pub finished: bool,
@@ -63,6 +65,31 @@ pub struct SpeakerStats {
     pub interruptions: usize,
 }
 
+/// A name and notes for a transcript, entered by the user; empty fields are unset.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Details {
+    /// Replaces the name made from the file.
+    pub title: String,
+    pub place: String,
+    /// What it was, such as "Abteilungssitzung".
+    pub occasion: String,
+    /// Keywords, separated by commas.
+    pub tags: String,
+    pub notes: String,
+}
+
+impl Details {
+    /// The filled-in fields as "label: value" lines, for exports.
+    pub fn lines(&self) -> Vec<String> {
+        [("Ort", &self.place), ("Anlass", &self.occasion), ("Schlagwörter", &self.tags), ("Notizen", &self.notes)]
+            .into_iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(k, v)| format!("{k}: {}", v.trim()))
+            .collect()
+    }
+}
+
 /// A translation of the paragraphs, each by the index of its first segment.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Translation {
@@ -94,7 +121,10 @@ impl Doc {
 
     /// The name shown in the history: the date for recordings, else the file name.
     pub fn title(&self) -> String {
-        title_of(&self.source)
+        match self.details.title.trim() {
+            "" => title_of(&self.source),
+            title => title.to_string(),
+        }
     }
 
     /// The word being spoken at `time` in the paragraph, the last one that started, as the
@@ -321,7 +351,11 @@ impl Doc {
                 }
             }
             "md" => {
-                let _ = writeln!(out, "# {}\n", file_name(&self.source));
+                let _ = writeln!(out, "# {}\n", self.title());
+                for line in self.details.lines() {
+                    let _ = writeln!(out, "{line}  ");
+                }
+                out.push('\n');
                 for p in self.paragraphs() {
                     match p.speaker {
                         Some(sp) => {
@@ -519,6 +553,16 @@ mod tests {
         assert_eq!(d.segments[0].text, "Hallo Kubernetes.");
         assert_eq!(d.segments[0].words[1].probability, 1.0);
         assert!(d.dirty);
+    }
+
+    #[test]
+    fn a_name_of_ones_own_replaces_the_file_name() {
+        let mut d = doc();
+        assert_eq!(d.title(), "Aufnahme 11.12.2026 12:00");
+        d.details.title = "Abteilungssitzung Dezember".into();
+        d.details.place = "Vereinsheim".into();
+        assert_eq!(d.title(), "Abteilungssitzung Dezember");
+        assert_eq!(d.details.lines(), ["Ort: Vereinsheim"]);
     }
 
     #[test]

@@ -343,6 +343,8 @@ struct Transcriber {
     /// The stretch around the word being corrected, to hear it again.
     replay: Option<(f32, f32)>,
     correction: Option<Correction>,
+    /// The details being edited, saved when the dialog is confirmed.
+    details: Option<doc::Details>,
     /// Whether the summary shows in full.
     summary_open: bool,
     /// Ends the live transcription of the recording.
@@ -416,6 +418,7 @@ impl Default for Transcriber {
             stop_at: None,
             replay: None,
             correction: None,
+            details: None,
             summary_open: true,
             live_stop: None,
             queue: VecDeque::new(),
@@ -1290,13 +1293,22 @@ impl Transcriber {
         let mut ai_action: Option<Ai> = None;
         let mut close_summary = false;
         let mut clicked_word: Option<WordClick> = None;
+        let mut open_details = false;
         let summary_open = &mut self.summary_open;
         let paused_at = self.paused_at;
         let mut playback: Option<Playback> = None;
         ui.card().w_fill().fill().p(0).children(|ui| {
             ui.row().w_fill().px(20).py(14).gap(12).items_center().children(|ui| {
                 ui.column().w_fill().gap(2).children(|ui| {
-                    ui.heading(doc.title()).truncate();
+                    ui.row().w_fill().gap(4).items_center().children(|ui| {
+                        ui.heading(doc.title()).truncate();
+                        if doc.finished {
+                            let edit = ui.button("").icon(IconName::Edit).ghost().small().tooltip("Name und Details");
+                            if edit.clicked() {
+                                open_details = true;
+                            }
+                        }
+                    });
                     let mut meta = clock(doc.duration);
                     if !doc.names.is_empty() {
                         let _ = write!(meta, " · {} Sprecher", doc.names.len());
@@ -1550,6 +1562,11 @@ impl Transcriber {
         }
         self.scroll_to = scroll_to;
 
+        if open_details {
+            self.details = self.doc.as_ref().map(|d| d.details.clone());
+            ui.open_dialog("details");
+        }
+        self.details_dialog(ui);
         if let Some(click) = clicked_word {
             self.open_correction(ui, click);
         }
@@ -1708,6 +1725,52 @@ impl Transcriber {
         self.play(ui, (click.start - 0.6).max(0.0));
         self.stop_at = Some(click.end + 0.6);
         self.replay = Some(((click.start - 0.6).max(0.0), click.end + 0.6));
+    }
+
+    /// Name, place, occasion, keywords and notes of the open transcript.
+    fn details_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(details) = &mut self.details else { return };
+        let fallback = self.doc.as_ref().map(|d| doc::Doc { details: doc::Details::default(), source: d.source.clone(), ..doc::Doc::default() }.title()).unwrap_or_default();
+        let mut save = false;
+        let mut cancel = false;
+        ui.dialog("details").title("Name und Details").children(|ui| {
+            ui.column().w(480).gap(12).children(|ui| {
+                ui.field("Name").children(|ui| {
+                    ui.text_input(&mut details.title).placeholder(&fallback).w_fill().autofocus();
+                });
+                ui.row().w_fill().gap(10).children(|ui| {
+                    ui.field("Ort").children(|ui| {
+                        ui.text_input(&mut details.place).placeholder("z. B. Vereinsheim").w_fill();
+                    });
+                    ui.field("Anlass").children(|ui| {
+                        ui.text_input(&mut details.occasion).placeholder("z. B. Abteilungssitzung").w_fill();
+                    });
+                });
+                ui.field("Schlagwörter").description("Durch Kommas getrennt").children(|ui| {
+                    ui.text_input(&mut details.tags).placeholder("z. B. KSK-Cup, Ehrungen").w_fill();
+                });
+                ui.field("Notizen").children(|ui| {
+                    ui.text_input(&mut details.notes).multiline(4).w_fill();
+                });
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.spacer();
+                    if ui.button("Abbrechen").ghost().clicked() {
+                        cancel = true;
+                    }
+                    save = ui.button("Speichern").primary().clicked();
+                });
+            });
+        });
+        if save {
+            if let (Some(doc), Some(details)) = (self.doc.as_mut(), self.details.take()) {
+                doc.details = details;
+                doc.dirty = true;
+            }
+            ui.close_dialog("details");
+        } else if cancel || ui.dialog_dismissed("details") {
+            self.details = None;
+            ui.close_dialog("details");
+        }
     }
 
     /// The dialog that offers the suggestions for an uncertain word.
@@ -2635,6 +2698,9 @@ mod finished_tests {
         }
         doc.duration = 90.0;
         doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
+        if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("details") {
+            app.details = Some(doc::Details { place: "Vereinsheim".into(), occasion: "Abteilungssitzung".into(), ..Default::default() });
+        }
         if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("correct") {
             app.correction = Some(Correction {
                 segment: 2,
