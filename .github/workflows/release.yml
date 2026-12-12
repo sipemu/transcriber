@@ -33,10 +33,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake clang libclang-dev libasound2-dev pkg-config
 
-      # whisper.cpp's Vulkan backend wants newer headers and glslc than Ubuntu 22.04 has.
+      # whisper.cpp's Vulkan backend wants newer headers and glslc than Ubuntu 22.04 has; the SDK
+      # brings those, but no longer the loader library to link against, which Ubuntu's has.
       - name: Install the Vulkan SDK
         if: matrix.variant == 'vulkan'
         run: |
+          sudo apt-get install -y libvulkan-dev
           curl -sSfL https://sdk.lunarg.com/sdk/download/latest/linux/vulkan_sdk.tar.xz -o vulkan_sdk.tar.xz
           mkdir -p "$RUNNER_TEMP/vulkan"
           tar -xJf vulkan_sdk.tar.xz -C "$RUNNER_TEMP/vulkan"
