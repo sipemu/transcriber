@@ -9,6 +9,7 @@ use anyhow::Result;
 
 use crate::{diarize, speakers, voices};
 use crate::transcribe::{Callbacks, Decode, Engine, Model, Segment, load_audio};
+use crate::tr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Speakers {
@@ -52,10 +53,10 @@ pub fn run(
     cancel: &Arc<AtomicBool>,
     send: impl Fn(Update) + Clone + Send + 'static,
 ) -> Result<Transcript> {
-    send(Update::Stage("Audio wird gelesen…"));
+    send(Update::Stage(tr!("Audio wird gelesen…", "Reading audio…")));
     let audio = Arc::new(load_audio(file)?);
     if audio.is_empty() {
-        anyhow::bail!("Die Datei enthält kein Audio");
+        anyhow::bail!("{}", tr!("Die Datei enthält kein Audio", "The file contains no audio"));
     }
     send(Update::Duration(audio.len() as f32 / 16_000.0));
 
@@ -80,12 +81,12 @@ pub fn run(
     let callbacks = Callbacks {
         loading_model: Box::new({
             let send = send.clone();
-            move || send(Update::Stage("Modell wird geladen…"))
+            move || send(Update::Stage(tr!("Modell wird geladen…", "Loading model…")))
         }),
         progress: Box::new({
             let send = send.clone();
             move |p| {
-                send(Update::Stage("Transkription läuft…"));
+                send(Update::Stage(tr!("Transkription läuft…", "Transcribing…")));
                 send(Update::Recognition(p as f32 / 100.0));
             }
         }),
@@ -103,14 +104,14 @@ pub fn run(
     let mut recognized = Vec::new();
     if let Some(handle) = diarization {
         // Compare the voices of the sentences while the speaker clustering still runs.
-        send(Update::Stage("Stimmen werden verglichen…"));
+        send(Update::Stage(tr!("Stimmen werden verglichen…", "Comparing voices…")));
         let matching = {
             let send = send.clone();
             speakers::embed_segments(&audio, &segments, &diarize::embedding_model(), move |f| {
                 send(Update::Matching(f))
             })
         };
-        send(Update::Stage("Sprecher werden zugeordnet…"));
+        send(Update::Stage(tr!("Sprecher werden zugeordnet…", "Assigning speakers…")));
         match (handle.join(), matching) {
             (Ok(Ok(turns)), Ok(e)) => {
                 let pieces = diarize::split_at_turns(std::mem::take(&mut segments), &turns);
@@ -139,7 +140,7 @@ pub fn run(
                     .collect();
             }
             (Ok(Err(e)), _) | (_, Err(e)) => speaker_error = Some(format!("{e:#}")),
-            (Err(_), _) => speaker_error = Some("Sprechererkennung ist abgestürzt".into()),
+            (Err(_), _) => speaker_error = Some(tr!("Sprechererkennung ist abgestürzt", "Speaker recognition crashed").into()),
         }
     }
     Ok(Transcript { segments, embeddings, speakers, recognized, speaker_error })

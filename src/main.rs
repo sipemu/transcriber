@@ -7,6 +7,7 @@ mod doc;
 mod download;
 mod export;
 mod gpu;
+mod lang;
 mod live;
 mod llm;
 mod log;
@@ -21,7 +22,6 @@ mod transcribe;
 mod voices;
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,20 +40,26 @@ use recorder::Recording;
 use transcribe::{Decode, Engine, MODELS, Model, clock};
 use voices::Voice;
 
-const LANGUAGES: [(&str, &str); 6] = [
-    ("de", "Deutsch"),
-    ("en", "Englisch"),
-    ("auto", "Automatisch"),
-    ("fr", "Französisch"),
-    ("es", "Spanisch"),
-    ("it", "Italienisch"),
-];
 
-const APPEARANCES: [(Appearance, &str); 3] = [
-    (Appearance::System, "Wie das System"),
-    (Appearance::Light, "Hell"),
-    (Appearance::Dark, "Dunkel"),
-];
+/// The languages of a conversation, by code, named in the interface's language.
+fn languages() -> [(&'static str, &'static str); 6] {
+    [
+        ("de", tr!("Deutsch", "German")),
+        ("en", tr!("Englisch", "English")),
+        ("auto", tr!("Automatisch", "Automatic")),
+        ("fr", tr!("Französisch", "French")),
+        ("es", tr!("Spanisch", "Spanish")),
+        ("it", tr!("Italienisch", "Italian")),
+    ]
+}
+
+fn appearances() -> [(Appearance, &'static str); 3] {
+    [
+        (Appearance::System, tr!("Wie das System", "Like the system")),
+        (Appearance::Light, tr!("Hell", "Light")),
+        (Appearance::Dark, tr!("Dunkel", "Dark")),
+    ]
+}
 
 fn appearance_name(appearance: Appearance) -> &'static str {
     match appearance {
@@ -63,15 +69,17 @@ fn appearance_name(appearance: Appearance) -> &'static str {
     }
 }
 
-const SPEAKER_MODES: [(Speakers, &str); 7] = [
-    (Speakers::Auto, "Automatisch"),
-    (Speakers::Count(2), "2 Personen"),
-    (Speakers::Count(3), "3 Personen"),
-    (Speakers::Count(4), "4 Personen"),
-    (Speakers::Count(5), "5 Personen"),
-    (Speakers::Count(6), "6 Personen"),
-    (Speakers::Off, "Aus"),
-];
+fn speaker_modes() -> [(Speakers, &'static str); 7] {
+    [
+        (Speakers::Auto, tr!("Automatisch", "Automatic")),
+        (Speakers::Count(2), tr!("2 Personen", "2 people")),
+        (Speakers::Count(3), tr!("3 Personen", "3 people")),
+        (Speakers::Count(4), tr!("4 Personen", "4 people")),
+        (Speakers::Count(5), tr!("5 Personen", "5 people")),
+        (Speakers::Count(6), tr!("6 Personen", "6 people")),
+        (Speakers::Off, tr!("Aus", "Off")),
+    ]
+}
 
 /// What the language model menu asked for.
 enum Ai {
@@ -88,8 +96,8 @@ fn summary_panel(ui: &mut Ui<'_>, summary: &str, open: &mut bool) -> (Option<f32
     ui.column().w_fill().px(20).pb(14).children(|ui| {
         ui.column().w_fill().max_w(TEXT_WIDTH + 88.0).p(14).gap(6).rounded_md().bg_muted().children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                let (label, icon) = if *open { ("Protokoll", IconName::ChevronDown) } else { ("Protokoll", IconName::ChevronRight) };
-                if ui.button(label).icon(icon).ghost().small().tooltip("Ein- oder ausklappen").clicked() {
+                let (label, icon) = if *open { (tr!("Protokoll", "Minutes"), IconName::ChevronDown) } else { (tr!("Protokoll", "Minutes"), IconName::ChevronRight) };
+                if ui.button(label).icon(icon).ghost().small().tooltip(tr!("Ein- oder ausklappen", "Expand or collapse")).clicked() {
                     *open = !*open;
                 }
                 if !*open {
@@ -102,7 +110,7 @@ fn summary_panel(ui: &mut Ui<'_>, summary: &str, open: &mut bool) -> (Option<f32
                     .icon(IconName::Close)
                     .ghost()
                     .small()
-                    .tooltip("Zusammenfassung entfernen")
+                    .tooltip(tr!("Zusammenfassung entfernen", "Remove the summary"))
                     .clicked();
             });
             let lines: Vec<&str> = if *open { summary.lines().map(str::trim).filter(|l| !l.is_empty()).collect() } else { Vec::new() };
@@ -191,8 +199,33 @@ fn split_times(text: &str) -> Vec<(&str, Option<u32>)> {
 /// Paragraphs per request when translating: few enough for the local model's answer length.
 const TRANSLATION_BATCH: usize = 30;
 
-/// Languages the language model translates into, by their German name.
-const TARGET_LANGUAGES: [&str; 6] = ["Englische", "Deutsche", "Französische", "Spanische", "Italienische", "Polnische"];
+/// Languages the language model translates into: the English name it is asked for, and the
+/// names shown in German and in English.
+const TARGET_LANGUAGES: [(&str, &str, &str); 6] = [
+    ("English", "Englisch", "English"),
+    ("German", "Deutsch", "German"),
+    ("French", "Französisch", "French"),
+    ("Spanish", "Spanisch", "Spanish"),
+    ("Italian", "Italienisch", "Italian"),
+    ("Polish", "Polnisch", "Polish"),
+];
+
+/// A share as "50 %" in German or "50%" in English.
+fn percent(share: f32) -> String {
+    let n = (share * 100.0).round();
+    if lang::english() { format!("{n:.0}%") } else { format!("{n:.0} %") }
+}
+
+/// A number with one decimal, with a decimal comma in German.
+fn decimal(x: f32) -> String {
+    let text = format!("{x:.1}");
+    if lang::english() { text } else { text.replace('.', ",") }
+}
+
+/// A day of an earlier date in the history, "11.12." or "11 Dec".
+fn day(t: chrono::NaiveDateTime) -> String {
+    t.format(if lang::english() { "%-d %b" } else { "%d.%m." }).to_string()
+}
 
 /// The widest a paragraph's text gets, about 80 characters.
 const TEXT_WIDTH: f32 = 760.0;
@@ -302,6 +335,8 @@ impl Busy {
 struct Transcriber {
     model: Model,
     language: &'static str,
+    /// Language of the interface: "system", "de" or "en".
+    interface: &'static str,
     speakers: Speakers,
     /// Names and terms given to Whisper as context.
     vocabularies: Vec<settings::Vocabulary>,
@@ -412,7 +447,8 @@ impl Default for Transcriber {
             .find(|m| m.file == saved.model)
             .or_else(|| all.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
-        let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
+        let language = languages().iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
+        let interface = lang::CHOICES.iter().find(|(code, _)| *code == saved.interface).map_or("system", |l| l.0);
         let saved_cloud = saved.cloud_dir.clone();
         let (saved_llm, saved_key, saved_gpu, saved_sounds, saved_hook, saved_unsure) = (
             saved.llm,
@@ -425,12 +461,13 @@ impl Default for Transcriber {
         Transcriber {
             model,
             language,
+            interface,
             speakers: saved.speakers,
             vocabularies: saved.vocabularies.clone(),
             vocabulary_list: saved.vocabulary_list,
             new_list: String::new(),
             skip_silence: saved.skip_silence,
-            appearance: APPEARANCES
+            appearance: appearances()
                 .iter()
                 .map(|a| a.0)
                 .find(|&a| appearance_name(a) == saved.appearance)
@@ -500,6 +537,7 @@ impl Transcriber {
         settings::Settings {
             model: self.model.file.to_string(),
             language: self.language.to_string(),
+            interface: self.interface.to_string(),
             speakers: self.speakers,
             vocabulary: String::new(),
             vocabularies: self.vocabularies.clone(),
@@ -588,20 +626,20 @@ impl Transcriber {
             ui.select(&mut self.vocabulary_list, &lists)
                 .w(170)
                 .disabled(busy)
-                .tooltip("Liste der Fachbegriffe, z. B. je Kunde oder Gesprächsart");
+                .tooltip(tr!("Liste der Fachbegriffe, z. B. je Kunde oder Gesprächsart", "List of terms, e.g. one per customer or kind of conversation"));
             if let Some(list) = self.vocabularies.get_mut(self.vocabulary_list) {
                 ui.text_input(&mut list.terms)
-                    .placeholder("Namen und Fachbegriffe, z. B. Müller, Kubernetes, ISO 27001")
+                    .placeholder(tr!("Namen und Fachbegriffe, z. B. Müller, Kubernetes, ISO 27001", "Names and terms, e.g. Miller, Kubernetes, ISO 27001"))
                     .w_fill()
                     .disabled(busy)
-                    .tooltip("Whisper schreibt diese Wörter dann eher richtig");
+                    .tooltip(tr!("Whisper schreibt diese Wörter dann eher richtig", "Whisper then spells these words right more often"));
             }
-            let new = ui.button("").icon(IconName::Plus).ghost().disabled(busy).tooltip("Neue Liste").response();
+            let new = ui.button("").icon(IconName::Plus).ghost().disabled(busy).tooltip(tr!("Neue Liste", "New list")).response();
             ui.popover(&new).children(|ui| {
                 ui.column().w(240).gap(8).children(|ui| {
-                    ui.text("Neue Liste").font_weight(FontWeight::SEMIBOLD);
-                    let name = ui.text_input(&mut self.new_list).placeholder("Name, z. B. Kunde A").autofocus().response();
-                    let ok = ui.button("Anlegen").primary().small().disabled(self.new_list.trim().is_empty()).clicked();
+                    ui.text(tr!("Neue Liste", "New list")).font_weight(FontWeight::SEMIBOLD);
+                    let name = ui.text_input(&mut self.new_list).placeholder(tr!("Name, z. B. Kunde A", "Name, e.g. Customer A")).autofocus().response();
+                    let ok = ui.button(tr!("Anlegen", "Create")).primary().small().disabled(self.new_list.trim().is_empty()).clicked();
                     if (ok || name.submitted()) && !self.new_list.trim().is_empty() {
                         add = true;
                         ui.close_popover();
@@ -613,7 +651,7 @@ impl Transcriber {
                 .icon(IconName::Trash)
                 .ghost()
                 .disabled(busy || self.vocabularies.len() < 2)
-                .tooltip("Diese Liste löschen")
+                .tooltip(tr!("Diese Liste löschen", "Delete this list"))
                 .clicked();
         });
         if add {
@@ -635,7 +673,7 @@ impl Transcriber {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Recorded(Ok(path)) => self.start_transcription(ui, path),
-                Event::Recorded(Err(e)) => self.error = Some(format!("Aufnahme: {e:#}")),
+                Event::Recorded(Err(e)) => self.error = Some(tr!("Aufnahme: {e:#}", "Recording: {e:#}", e = e)),
                 Event::Job(update) => self.apply(update),
                 Event::Finished(result) => self.finish(ui, result),
                 Event::VoiceRecorded(Ok(path)) => {
@@ -648,16 +686,16 @@ impl Transcriber {
                         notify.send(Event::VoiceLearned(result));
                     });
                 }
-                Event::VoiceRecorded(Err(e)) => self.error = Some(format!("Aufnahme: {e:#}")),
+                Event::VoiceRecorded(Err(e)) => self.error = Some(tr!("Aufnahme: {e:#}", "Recording: {e:#}", e = e)),
                 Event::VoiceLearned(result) => {
                     self.learning = false;
                     match result.and_then(|v| voices::save(&v).map(|()| v)) {
                         Ok(voice) => {
-                            ui.toast(format_args!("Stimme „{}“ gelernt", voice.name));
+                            ui.toast(tr!("Stimme „{}“ gelernt", "Voice “{}” learned", voice.name));
                             self.voice_name.clear();
                             self.voices = voices::load();
                         }
-                        Err(e) => self.error = Some(format!("Stimme lernen: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Stimme lernen: {e:#}", "Learning the voice: {e:#}", e = e)),
                     }
                 }
                 Event::Retranscribed(id, range, result) => {
@@ -666,13 +704,13 @@ impl Transcriber {
                         Ok(new) if !new.is_empty() => {
                             if let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) {
                                 doc.replace_segments(range, new);
-                                ui.toast("Stelle neu transkribiert");
+                                ui.toast(tr!("Stelle neu transkribiert", "Passage transcribed again"));
                             }
                         }
                         Ok(_) => {
-                            ui.toast("Keine Sprache erkannt; die Stelle bleibt, wie sie war");
+                            ui.toast(tr!("Keine Sprache erkannt; die Stelle bleibt, wie sie war", "No speech recognized; the passage stays as it was"));
                         }
-                        Err(e) => self.error = Some(format!("Neu transkribieren: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Neu transkribieren: {e:#}", "Transcribing again: {e:#}", e = e)),
                     }
                 }
                 Event::Alternatives(segment, word, result) => {
@@ -692,12 +730,12 @@ impl Transcriber {
                     }
                 }
                 Event::DictationRecorded(Ok(path)) => self.transcribe_dictation(ui, path),
-                Event::DictationRecorded(Err(e)) => self.error = Some(format!("Diktat: {e:#}")),
+                Event::DictationRecorded(Err(e)) => self.error = Some(tr!("Diktat: {e:#}", "Dictation: {e:#}", e = e)),
                 Event::Dictated(result) => {
                     self.dictating = false;
                     match result {
                         Ok(text) if text.trim().is_empty() => {
-                            ui.toast("Diktat: nichts verstanden");
+                            ui.toast(tr!("Diktat: nichts verstanden", "Dictation: nothing understood"));
                         }
                         Ok(text) => {
                             log::line(format_args!("Diktat: {} Zeichen", text.chars().count()));
@@ -710,7 +748,7 @@ impl Transcriber {
                                 }
                             });
                         }
-                        Err(e) => self.error = Some(format!("Diktat: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Diktat: {e:#}", "Dictation: {e:#}", e = e)),
                     }
                 }
                 Event::GpuInstall(f) => self.gpu_install = Some(f),
@@ -718,11 +756,11 @@ impl Transcriber {
                     self.gpu_install = None;
                     match result {
                         Ok(()) => {
-                            ui.toast("GPU-Bibliotheken geladen; wirkt beim nächsten Start");
+                            ui.toast(tr!("GPU-Bibliotheken geladen; wirkt beim nächsten Start", "GPU libraries loaded; takes effect at the next start"));
                         }
                         Err(e) => {
                             self.gpu_speakers = false;
-                            self.error = Some(format!("GPU-Bibliotheken: {e:#}"));
+                            self.error = Some(tr!("GPU-Bibliotheken: {e:#}", "GPU libraries: {e:#}", e = e));
                         }
                     }
                 }
@@ -742,7 +780,7 @@ impl Transcriber {
                             }
                             None => self.store_in_history(&id, |d| d.summary = Some(summary)),
                         },
-                        Err(e) => self.error = Some(format!("Zusammenfassung: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Zusammenfassung: {e:#}", "Summary: {e:#}", e = e)),
                     }
                 }
                 Event::Translated(id, result) => {
@@ -758,7 +796,7 @@ impl Transcriber {
                                 None => self.store_in_history(&id, |d| d.translation = Some(translation)),
                             }
                         }
-                        Err(e) => self.error = Some(format!("Übersetzung: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Übersetzung: {e:#}", "Translation: {e:#}", e = e)),
                     }
                 }
                 Event::LiveSegment(id, segment) => {
@@ -779,14 +817,14 @@ impl Transcriber {
                                 self.player = Some(Player::start(audio, from));
                             }
                         }
-                        Err(e) => self.error = Some(format!("Abspielen: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Abspielen: {e:#}", "Playback: {e:#}", e = e)),
                     }
                 }
                 Event::Stored(id, result) => {
                     self.storing = false;
                     match result {
                         Ok(folder) => {
-                            ui.toast(format_args!("Abgelegt in {}", folder.display()));
+                            ui.toast(tr!("Abgelegt in {}", "Stored in {}", folder.display()));
                             // Remembered, so that the next time updates the same folder.
                             if let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) {
                                 doc.stored = Some(folder);
@@ -796,7 +834,7 @@ impl Transcriber {
                                 let _ = doc::save(&doc);
                             }
                         }
-                        Err(e) => self.error = Some(format!("Ablegen: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Ablegen: {e:#}", "Storing: {e:#}", e = e)),
                     }
                 }
                 Event::Download(fraction) => self.download = Some(fraction),
@@ -804,9 +842,9 @@ impl Transcriber {
                     self.download = None;
                     match result {
                         Ok(()) => {
-                            ui.toast(format_args!("Modell {} ist bereit", self.model.name));
+                            ui.toast(tr!("Modell {} ist bereit", "Model {} is ready", self.model.label()));
                         }
-                        Err(e) => self.error = Some(format!("Download: {e:#}")),
+                        Err(e) => self.error = Some(tr!("Download: {e:#}", "Download: {e:#}", e = e)),
                     }
                 }
             }
@@ -857,7 +895,7 @@ impl Transcriber {
                 doc.names = (0..transcript.speakers)
                     .map(|i| match transcript.recognized.get(i) {
                         Some(Some((name, _))) => name.clone(),
-                        _ => format!("Sprecher {}", i + 1),
+                        _ => tr!("Sprecher {}", "Speaker {}", i + 1),
                     })
                     .collect();
                 doc.recognized = transcript.recognized;
@@ -867,13 +905,14 @@ impl Transcriber {
                 doc.finished = true;
                 self.notice = transcript
                     .speaker_error
-                    .map(|e| format!("Sprecher konnten nicht getrennt werden: {e}"));
+                    .map(|e| tr!("Sprecher konnten nicht getrennt werden: {e}", "Speakers could not be told apart: {e}", e = e));
                 if doc.segments.is_empty() {
-                    ui.toast("Keine Sprache erkannt");
+                    ui.toast(tr!("Keine Sprache erkannt", "No speech recognized"));
                 } else {
                     let seconds = busy.map_or(0, |b| b.started.elapsed().as_secs());
-                    ui.toast(format_args!(
+                    ui.toast(tr!(
                         "Fertig: {} Audio in {} transkribiert",
+                        "Done: {} of audio transcribed in {}",
                         clock(doc.duration),
                         clock(seconds as f32)
                     ));
@@ -886,7 +925,7 @@ impl Transcriber {
             Err(e) => {
                 doc.finished = true;
                 if busy.is_some_and(|b| b.cancel.load(Ordering::Relaxed)) {
-                    ui.toast("Transkription abgebrochen");
+                    ui.toast(tr!("Transkription abgebrochen", "Transcription cancelled"));
                 } else {
                     self.error = Some(format!("{}: {e:#}", file_name(&doc.source)));
                 }
@@ -958,9 +997,10 @@ impl Transcriber {
 
     fn start_transcription(&mut self, ui: &Ui<'_>, file: PathBuf) {
         if !self.model.is_downloaded() {
-            self.error = Some(format!(
+            self.error = Some(tr!(
                 "Das Modell {} fehlt; bitte zuerst herunterladen. Die Datei liegt unter {}",
-                self.model.name,
+                "The model {} is missing; please download it first. The file is at {}",
+                self.model.label(),
                 file.display()
             ));
             return;
@@ -990,7 +1030,7 @@ impl Transcriber {
         self.error = None;
         self.notice = None;
         self.busy = Some(Busy {
-            stage: "Wird vorbereitet…",
+            stage: tr!("Wird vorbereitet…", "Preparing…"),
             recognition: 0.0,
             diarization: (self.speakers != Speakers::Off).then_some(0.0),
             matching: None,
@@ -1008,7 +1048,7 @@ impl Transcriber {
             .iter()
             .map(|m| {
                 let mark = if m.is_downloaded() { "" } else { "  ↓" };
-                (*m, format!("{}{mark}", m.name))
+                (*m, format!("{}{mark}", m.label()))
             })
             .collect();
         let busy = self.busy.is_some();
@@ -1017,54 +1057,54 @@ impl Transcriber {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             if !recording {
                 record = ui
-                    .button("Aufnehmen")
+                    .button(tr!("Aufnehmen", "Record"))
                     .icon(IconName::Mic)
                     .primary()
                     .disabled(busy)
-                    .tooltip("Aufnahme starten (Strg+R)")
+                    .tooltip(tr!("Aufnahme starten (Strg+R)", "Start recording (Ctrl+R)"))
                     .clicked();
             }
             let open = ui
-                .button("Öffnen…")
+                .button(tr!("Öffnen…", "Open…"))
                 .icon(IconName::FileAudio)
                 .outline()
                 .disabled(recording)
-                .tooltip("Audio- oder Videodateien transkribieren, auch mehrere (Strg+O)");
+                .tooltip(tr!("Audio- oder Videodateien transkribieren, auch mehrere (Strg+O)", "Transcribe audio or video files, several at once too (Ctrl+O)"));
             if open.clicked() {
-                ui.show_file_dialog("open", FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS));
+                ui.show_file_dialog("open", FileDialog::open_files().filter(tr!("Audio und Video", "Audio and video"), &AUDIO_EXTENSIONS));
             }
             let list = self.vocabularies.get(self.vocabulary_list).map_or(String::new(), |v| v.name.clone());
             let terms = ui
-                .button(format_args!("Fachbegriffe: {list}"))
+                .button(tr!("Fachbegriffe: {list}", "Terms: {list}", list = list))
                 .icon(IconName::Text)
                 .ghost()
-                .tooltip("Namen und Begriffe, die Whisper richtig schreiben soll")
+                .tooltip(tr!("Namen und Begriffe, die Whisper richtig schreiben soll", "Names and terms Whisper should spell right"))
                 .response();
             ui.popover(&terms).children(|ui| {
                 ui.column().w(560).gap(10).children(|ui| {
-                    ui.text("Fachbegriffe").font_weight(FontWeight::SEMIBOLD);
-                    ui.text("Whisper schreibt diese Namen und Begriffe dann eher richtig. Eine Liste je Kunde oder Gesprächsart.")
+                    ui.text(tr!("Fachbegriffe", "Terms")).font_weight(FontWeight::SEMIBOLD);
+                    ui.text(tr!("Whisper schreibt diese Namen und Begriffe dann eher richtig. Eine Liste je Kunde oder Gesprächsart.", "Whisper then spells these names and terms right more often. One list per customer or kind of conversation."))
                         .muted()
                         .text_sm();
                     self.vocabulary(ui, busy);
                 });
             });
-            if ui.button(format_args!("Stimmen ({})", self.voices.len())).icon(IconName::Users).ghost().clicked() {
+            if ui.button(tr!("Stimmen ({})", "Voices ({})", self.voices.len())).icon(IconName::Users).ghost().clicked() {
                 ui.open_dialog("voices");
             }
             ui.spacer();
-            ui.select(&mut self.language, &LANGUAGES).w(140).disabled(busy).tooltip("Sprache des Gesprächs");
-            ui.select(&mut self.speakers, &SPEAKER_MODES)
+            ui.select(&mut self.language, &languages()).w(140).disabled(busy).tooltip(tr!("Sprache des Gesprächs", "Language of the conversation"));
+            ui.select(&mut self.speakers, &speaker_modes())
                 .w(150)
                 .disabled(busy)
-                .tooltip("Personenzahl vorgeben, wenn bekannt: das trennt deutlich besser");
-            if ui.button("").icon(IconName::Settings).outline().tooltip("Einstellungen").clicked() {
+                .tooltip(tr!("Personenzahl vorgeben, wenn bekannt: das trennt deutlich besser", "Set the number of people if known: speakers are told apart much better"));
+            if ui.button("").icon(IconName::Settings).outline().tooltip(tr!("Einstellungen", "Settings")).clicked() {
                 ui.open_dialog("settings");
             }
         });
         let shortcut_record = ui.shortcut_pressed(Shortcut::command('r'));
         if ui.shortcut_pressed(Shortcut::command('o')) && !recording {
-            ui.show_file_dialog("open", FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS));
+            ui.show_file_dialog("open", FileDialog::open_files().filter(tr!("Audio und Video", "Audio and video"), &AUDIO_EXTENSIONS));
         }
         if (record || shortcut_record) && !recording && !busy {
             self.start_recording(ui);
@@ -1074,88 +1114,95 @@ impl Transcriber {
         if ui.files_hovering() {
             ui.row().w_fill().p(16).gap(10).items_center().justify_center().rounded_md().bg_muted().children(|ui| {
                 ui.icon(IconName::Upload);
-                ui.text("Loslassen, um die Dateien zu transkribieren").font_weight(FontWeight::MEDIUM);
+                ui.text(tr!("Loslassen, um die Dateien zu transkribieren", "Drop to transcribe the files")).font_weight(FontWeight::MEDIUM);
             });
         }
         let mut appearance_changed = false;
+        let mut interface_changed = false;
         let mut gpu_download = false;
-        ui.dialog("settings").title("Einstellungen").children(|ui| {
+        ui.dialog("settings").title(tr!("Einstellungen", "Settings")).children(|ui| {
             ui.column().w(440).gap(16).children(|ui| {
-                ui.field("Modell")
-                    .description("Größere Modelle sind genauer und langsamer; ↓ wird beim ersten Mal geladen.")
+                ui.field("Sprache / Language").children(|ui| {
+                    interface_changed = ui.select(&mut self.interface, &lang::CHOICES).w_fill().changed();
+                });
+                ui.field(tr!("Modell", "Model"))
+                    .description(tr!("Größere Modelle sind genauer und langsamer; ↓ wird beim ersten Mal geladen.", "Larger models are more accurate and slower; ↓ is downloaded on first use."))
                     .children(|ui| {
                         ui.select(&mut self.model, &models).w_fill().disabled(locked);
                     });
                 let folder = data_dir().join("models");
-                ui.field("Eigene Modelle und Installation ohne Internet")
-                    .description(format!(
+                ui.field(tr!("Eigene Modelle und Installation ohne Internet", "Own models and installing without internet"))
+                    .description(tr!(
                         "Whisper-Modelle (ggml-*.bin) in {} ablegen; sie erscheinen danach in der Auswahl. Ohne Internet die Dateien von einem anderen Rechner dorthin kopieren.",
+                        "Put Whisper models (ggml-*.bin) into {}; they then appear in the list. Without internet, copy the files there from another computer.",
                         folder.display()
                     ))
                     .children(|ui| {
-                        if ui.button("Ordner öffnen").icon(IconName::FolderOpen).outline().small().clicked() {
+                        if ui.button(tr!("Ordner öffnen", "Open folder")).icon(IconName::FolderOpen).outline().small().clicked() {
                             let _ = std::fs::create_dir_all(&folder);
                             let _ = std::process::Command::new("xdg-open").arg(&folder).spawn();
                         }
                     });
-                ui.field("Cloud-Ordner")
-                    .description("„Ablegen“ legt hier je Besprechung einen Ordner an: Protokoll als Word-Datei, Aufnahme und Transkript. Ein Ordner, den ein Sync-Programm mit der Cloud abgleicht, z. B. rclone mount für Google Drive oder der Nextcloud-Client.")
+                ui.field(tr!("Cloud-Ordner", "Cloud folder"))
+                    .description(tr!("„Ablegen“ legt hier je Besprechung einen Ordner an: Protokoll als Word-Datei, Aufnahme und Transkript. Ein Ordner, den ein Sync-Programm mit der Cloud abgleicht, z. B. rclone mount für Google Drive oder der Nextcloud-Client.", "“Store” puts a folder per meeting here: the minutes as a Word file, the recording and the transcript. A folder a sync program keeps in step with the cloud, e.g. rclone mount for Google Drive or the Nextcloud client."))
                     .children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            if ui.button("Wählen…").icon(IconName::FolderOpen).outline().small().clicked() {
-                                ui.show_file_dialog("cloud", FileDialog::open_folder().title("Cloud-Ordner wählen"));
+                            if ui.button(tr!("Wählen…", "Choose…")).icon(IconName::FolderOpen).outline().small().clicked() {
+                                ui.show_file_dialog("cloud", FileDialog::open_folder().title(tr!("Cloud-Ordner wählen", "Choose the cloud folder")));
                             }
-                            let shown = if self.cloud_dir.is_empty() { "nicht gewählt" } else { self.cloud_dir.as_str() };
+                            let shown = if self.cloud_dir.is_empty() { tr!("nicht gewählt", "not chosen") } else { self.cloud_dir.as_str() };
                             ui.text(shown).muted().text_sm();
                         });
                     });
-                ui.switch(&mut self.sounds, "Ton bei Start und Stopp der Aufnahme");
-                ui.switch(&mut self.export_unsure, "Unsicherheiten im Export markieren")
-                    .tooltip("Unsichere Wörter, Sprecher und Überlappungen in Text, Markdown, Word und PDF");
-                ui.field("Diktieren")
-                    .description("Eine Taste für transcriber --toggle-dictation festlegen (KDE: Systemeinstellungen → Kurzbefehle → Befehl hinzufügen). Erster Druck: sprechen; zweiter: Text wird ins aktive Fenster eingefügt. Optional schreibt ein Befehl den Text vorher um, z. B. ein Skript, das Füllwörter entfernt.")
+                ui.switch(&mut self.sounds, tr!("Ton bei Start und Stopp der Aufnahme", "Sound when a recording starts and stops"));
+                ui.switch(&mut self.export_unsure, tr!("Unsicherheiten im Export markieren", "Mark uncertainties in exports"))
+                    .tooltip(tr!("Unsichere Wörter, Sprecher und Überlappungen in Text, Markdown, Word und PDF", "Unsure words, speakers and overlaps in text, Markdown, Word and PDF"));
+                ui.field(tr!("Diktieren", "Dictation"))
+                    .description(tr!("Eine Taste für transcriber --toggle-dictation festlegen (KDE: Systemeinstellungen → Kurzbefehle → Befehl hinzufügen). Erster Druck: sprechen; zweiter: Text wird ins aktive Fenster eingefügt. Optional schreibt ein Befehl den Text vorher um, z. B. ein Skript, das Füllwörter entfernt.", "Bind a key to transcriber --toggle-dictation (KDE: System Settings → Shortcuts → Add Command). First press: speak; second: the text is pasted into the active window. Optionally a command rewrites the text first, e.g. a script that removes filler words."))
                     .children(|ui| {
-                        ui.text_input(&mut self.dictation_hook).placeholder("Nachbearbeitung, z. B. ~/bin/aufraeumen.sh (optional)").w_fill();
+                        ui.text_input(&mut self.dictation_hook).placeholder(tr!("Nachbearbeitung, z. B. ~/bin/aufraeumen.sh (optional)", "Post-processing, e.g. ~/bin/cleanup.sh (optional)")).w_fill();
                     });
                 ui.row().gap(8).items_center().children(|ui| {
-                    if ui.button("Debug-Protokoll öffnen").icon(IconName::Text).outline().small().clicked() {
+                    if ui.button(tr!("Debug-Protokoll öffnen", "Open debug log")).icon(IconName::Text).outline().small().clicked() {
                         log::line("Protokoll geöffnet");
                         let _ = std::process::Command::new("xdg-open").arg(log::path()).spawn();
                     }
                     ui.text(log::path().display()).muted().text_sm();
                 });
-                ui.switch(&mut self.skip_silence, "Stille überspringen")
+                ui.switch(&mut self.skip_silence, tr!("Stille überspringen", "Skip silence"))
                     .disabled(self.busy.is_some())
-                    .tooltip("Pausen vorher herausschneiden: schneller, weniger erfundener Text");
-                ui.field("Darstellung").children(|ui| {
-                    appearance_changed = ui.select(&mut self.appearance, &APPEARANCES).w_fill().changed();
+                    .tooltip(tr!("Pausen vorher herausschneiden: schneller, weniger erfundener Text", "Cut out pauses first: faster, less made-up text"));
+                ui.field(tr!("Darstellung", "Appearance")).children(|ui| {
+                    appearance_changed = ui.select(&mut self.appearance, &appearances()).w_fill().changed();
                 });
                 let providers = [
-                    (llm::Provider::Local, "Lokal auf der Grafikkarte"),
+                    (llm::Provider::Local, tr!("Lokal auf der Grafikkarte", "Locally on the graphics card")),
                     (llm::Provider::Claude, "Claude (Anthropic)"),
                 ];
                 let note = match self.llm {
-                    llm::Provider::Local => format!(
-                        "Alles bleibt auf dem Rechner. Beim ersten Mal werden etwa {:.1} GB geladen.",
-                        llm::LOCAL_DOWNLOAD_GB
+                    llm::Provider::Local => tr!(
+                        "Alles bleibt auf dem Rechner. Beim ersten Mal werden etwa {} GB geladen.",
+                        "Everything stays on this computer. The first time loads about {} GB.",
+                        decimal(llm::LOCAL_DOWNLOAD_GB)
                     ),
-                    llm::Provider::Claude => "Genauer; der Transkripttext wird dafür an Anthropic gesendet.".into(),
+                    llm::Provider::Claude => tr!("Genauer; der Transkripttext wird dafür an Anthropic gesendet.", "More accurate; the transcript text is sent to Anthropic for it.").into(),
                 };
-                ui.field("Sprachmodell für Zusammenfassung und Übersetzung").description(note).children(|ui| {
+                ui.field(tr!("Sprachmodell für Zusammenfassung und Übersetzung", "Language model for summary and translation")).description(note).children(|ui| {
                     ui.select(&mut self.llm, &providers).w_fill();
                 });
                 let note = if gpu::active() {
-                    "Aktiv: Die Sprecher werden auf der Grafikkarte erkannt (CUDA).".to_string()
+                    tr!("Aktiv: Die Sprecher werden auf der Grafikkarte erkannt (CUDA).", "Active: speakers are recognized on the graphics card (CUDA).").to_string()
                 } else {
-                    format!(
-                        "Etwa 1,5× schneller. Lädt einmalig rund {:.1} GB NVIDIA-Bibliotheken ({:.1} GB auf der Platte); wirkt nach einem Neustart.",
-                        gpu::DOWNLOAD_GB,
-                        gpu::DISK_GB
+                    tr!(
+                        "Etwa 1,5× schneller. Lädt einmalig rund {} GB NVIDIA-Bibliotheken ({} GB auf der Platte); wirkt nach einem Neustart.",
+                        "About 1.5× faster. Downloads about {} GB of NVIDIA libraries once ({} GB on disk); takes effect after a restart.",
+                        decimal(gpu::DOWNLOAD_GB),
+                        decimal(gpu::DISK_GB)
                     )
                 };
-                ui.field("Sprechererkennung").description(note).children(|ui| {
+                ui.field(tr!("Sprechererkennung", "Speaker recognition")).description(note).children(|ui| {
                     let switched = ui
-                        .switch(&mut self.gpu_speakers, "Auf der Grafikkarte (NVIDIA)")
+                        .switch(&mut self.gpu_speakers, tr!("Auf der Grafikkarte (NVIDIA)", "On the graphics card (NVIDIA)"))
                         .disabled(self.gpu_install.is_some())
                         .changed();
                     if switched && self.gpu_speakers && !gpu::installed() {
@@ -1167,7 +1214,7 @@ impl Transcriber {
                 });
                 if self.llm == llm::Provider::Claude {
                     ui.field("API-Key")
-                        .description("Leer lassen, um ANTHROPIC_API_KEY zu verwenden. Wird in einstellungen.json gespeichert.")
+                        .description(tr!("Leer lassen, um ANTHROPIC_API_KEY zu verwenden. Wird in einstellungen.json gespeichert.", "Leave empty to use ANTHROPIC_API_KEY. Kept in einstellungen.json."))
                         .children(|ui| {
                             ui.text_input(&mut self.api_key).placeholder("sk-ant-…").password().w_fill();
                         });
@@ -1183,6 +1230,10 @@ impl Transcriber {
                 notify.send(Event::GpuInstalled(result));
             });
         }
+        if interface_changed {
+            lang::set(self.interface);
+            ui.set_locale(lang::locale());
+        }
         if appearance_changed || !self.appearance_applied {
             ui.set_appearance(self.appearance);
             self.appearance_applied = true;
@@ -1194,19 +1245,20 @@ impl Transcriber {
             return;
         }
         ui.card().w_fill().p(16).gap(10).children(|ui| {
-            ui.text(format_args!(
+            ui.text(tr!(
                 "Das Modell „{}“ (≈ {} MB) ist noch nicht heruntergeladen.",
-                self.model.name, self.model.size_mb
+                "The model “{}” (≈ {} MB) is not downloaded yet.",
+                self.model.label(), self.model.size_mb
             ));
             match self.download {
                 Some(fraction) => {
                     ui.row().w_fill().gap(12).items_center().children(|ui| {
                         ui.progress(fraction as f64).w_fill();
-                        ui.text(format_args!("{:.0} %", fraction * 100.0)).muted().mono();
+                        ui.text(percent(fraction)).muted().mono();
                     });
                 }
                 None => {
-                    if ui.button("Herunterladen").icon(IconName::Download).primary().clicked() {
+                    if ui.button(tr!("Herunterladen", "Download")).icon(IconName::Download).primary().clicked() {
                         self.start_download(ui);
                     }
                 }
@@ -1234,10 +1286,10 @@ impl Transcriber {
             let mut stop = false;
             ui.row().w_fill().p(12).gap(10).items_center().rounded_md().bg_muted().children(|ui| {
                 ui.spinner();
-                ui.text(if self.dictating { "Diktat wird geschrieben…" } else { "Diktat läuft – nochmal die Diktiertaste drücken" });
+                ui.text(if self.dictating { tr!("Diktat wird geschrieben…", "Writing the dictation…") } else { tr!("Diktat läuft – nochmal die Diktiertaste drücken", "Dictating – press the dictation key again") });
                 ui.spacer();
                 if self.dictation.is_some() {
-                    stop = ui.button("Fertig").icon(IconName::Stop).outline().small().clicked();
+                    stop = ui.button(tr!("Fertig", "Done")).icon(IconName::Stop).outline().small().clicked();
                 }
             });
             if stop {
@@ -1268,29 +1320,29 @@ impl Transcriber {
                     ui.spinner();
                     ui.text(busy.stage).font_weight(FontWeight::SEMIBOLD);
                     ui.spacer();
-                    let mut status = format!("{} vergangen", clock(elapsed));
+                    let mut status = tr!("{} vergangen", "{} elapsed", clock(elapsed));
                     if let Some(r) = remaining {
-                        let _ = write!(status, " · noch ca. {}", clock(r));
+                        status.push_str(&tr!(" · noch ca. {}", " · about {} left", clock(r)));
                     }
                     ui.text(status).muted().text_sm();
-                    cancelled = ui.button("Abbrechen").ghost().small().clicked();
+                    cancelled = ui.button(tr!("Abbrechen", "Cancel")).ghost().small().clicked();
                 });
                 progress_line(ui, "Text", busy.recognition, None);
                 if let Some(d) = busy.diarization {
                     let searching = busy.diarization_started.is_none();
-                    progress_line(ui, "Sprecher", d, searching.then_some("Sprachabschnitte werden gesucht…"));
+                    progress_line(ui, tr!("Sprecher", "Speakers"), d, searching.then_some(tr!("Sprachabschnitte werden gesucht…", "Looking for speech…")));
                 }
                 if let Some(m) = busy.matching {
-                    progress_line(ui, "Abgleich", m, None);
+                    progress_line(ui, tr!("Abgleich", "Matching"), m, None);
                 }
                 if !self.queue.is_empty() {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         let names: Vec<String> = self.queue.iter().map(|p| file_name(p)).collect();
                         let n = self.queue.len();
-                        let label = if n == 1 { "Danach noch 1 Datei".to_string() } else { format!("Danach noch {n} Dateien") };
+                        let label = if n == 1 { tr!("Danach noch 1 Datei", "1 more file after this").to_string() } else { tr!("Danach noch {n} Dateien", "{n} more files after this", n = n) };
                         ui.text(label).muted().text_sm().tooltip(names.join("\n"));
                         ui.spacer();
-                        if ui.button("Warteschlange leeren").ghost().small().clicked() {
+                        if ui.button(tr!("Warteschlange leeren", "Clear the queue")).ghost().small().clicked() {
                             clear_queue = true;
                         }
                     });
@@ -1321,16 +1373,16 @@ impl Transcriber {
             let (mut record, mut open) = (false, false);
             let blocked = self.busy.is_some() || self.recording.is_some();
             ui.column().fill().items_center().justify_center().children(|ui| {
-                ui.empty("Kein Transkript geöffnet")
+                ui.empty(tr!("Kein Transkript geöffnet", "No transcript open"))
                     .icon(IconName::Mic)
-                    .description("Nimm ein Gespräch auf oder öffne Audio- und Videodateien. Fertige Transkripte stehen links im Verlauf.")
+                    .description(tr!("Nimm ein Gespräch auf oder öffne Audio- und Videodateien. Fertige Transkripte stehen links im Verlauf.", "Record a conversation or open audio and video files. Finished transcripts are in the history on the left."))
                     .children(|ui| {
                         ui.column().items_center().gap(12).children(|ui| {
                             ui.row().gap(10).children(|ui| {
-                                record = ui.button("Aufnahme starten").icon(IconName::Mic).primary().large().disabled(blocked).clicked();
-                                open = ui.button("Dateien öffnen…").icon(IconName::FileAudio).outline().large().clicked();
+                                record = ui.button(tr!("Aufnahme starten", "Start recording")).icon(IconName::Mic).primary().large().disabled(blocked).clicked();
+                                open = ui.button(tr!("Dateien öffnen…", "Open files…")).icon(IconName::FileAudio).outline().large().clicked();
                             });
-                            ui.text("oder Dateien ins Fenster ziehen · Strg+R nimmt auf · Strg+O öffnet").muted().text_sm();
+                            ui.text(tr!("oder Dateien ins Fenster ziehen · Strg+R nimmt auf · Strg+O öffnet", "or drop files into the window · Ctrl+R records · Ctrl+O opens")).muted().text_sm();
                         });
                     });
             });
@@ -1338,7 +1390,7 @@ impl Transcriber {
                 self.start_recording(ui);
             }
             if open {
-                ui.show_file_dialog("open", FileDialog::open_files().filter("Audio und Video", &AUDIO_EXTENSIONS));
+                ui.show_file_dialog("open", FileDialog::open_files().filter(tr!("Audio und Video", "Audio and video"), &AUDIO_EXTENSIONS));
             }
             return;
         }
@@ -1402,7 +1454,7 @@ impl Transcriber {
                     ui.row().w_fill().gap(4).items_center().children(|ui| {
                         ui.heading(doc.title()).truncate();
                         if doc.finished {
-                            let edit = ui.button("").icon(IconName::Edit).ghost().small().tooltip("Name und Details");
+                            let edit = ui.button("").icon(IconName::Edit).ghost().small().tooltip(tr!("Name und Details", "Name and details"));
                             if edit.clicked() {
                                 open_details = true;
                             }
@@ -1410,16 +1462,16 @@ impl Transcriber {
                     });
                     let mut meta = clock(doc.duration);
                     if !doc.names.is_empty() {
-                        let _ = write!(meta, " · {} Sprecher", doc.names.len());
+                        meta.push_str(&tr!(" · {} Sprecher", " · {} speakers", doc.names.len()));
                     }
                     if !doc.finished {
-                        meta.push_str(" · läuft");
+                        meta.push_str(tr!(" · läuft", " · running"));
                     }
                     ui.text(meta).muted().text_sm();
                 });
                 let input = ui
                     .text_input(search)
-                    .placeholder("Suchen (Strg+F)")
+                    .placeholder(tr!("Suchen (Strg+F)", "Search (Ctrl+F)"))
                     .w(180)
                     .response();
                 if focus_search {
@@ -1432,14 +1484,14 @@ impl Transcriber {
                     ui.text(format_args!("{}/{}", (*hit).min(hits.len() - 1) + 1, hits.len()))
                         .muted()
                         .text_sm();
-                    if ui.button("").icon(IconName::ChevronUp).ghost().small().tooltip("Vorheriger Treffer").clicked() {
+                    if ui.button("").icon(IconName::ChevronUp).ghost().small().tooltip(tr!("Vorheriger Treffer", "Previous match")).clicked() {
                         step_search = Some(-1);
                     }
-                    if ui.button("").icon(IconName::ChevronDown).ghost().small().tooltip("Nächster Treffer").clicked() {
+                    if ui.button("").icon(IconName::ChevronDown).ghost().small().tooltip(tr!("Nächster Treffer", "Next match")).clicked() {
                         step_search = Some(1);
                     }
                 } else if !query.is_empty() && query.chars().count() >= 2 {
-                    ui.text("keine Treffer").muted().text_sm();
+                    ui.text(tr!("keine Treffer", "no matches")).muted().text_sm();
                 }
                 let empty = doc.segments.is_empty() || !doc.finished;
                 if let Some(status) = ai_status {
@@ -1447,29 +1499,29 @@ impl Transcriber {
                     ui.text(status).muted().text_sm();
                 }
                 let ai = ui
-                    .button("KI")
+                    .button(tr!("KI", "AI"))
                     .icon(IconName::Sparkle)
                     .outline()
                     .disabled(empty || ai_status.is_some())
-                    .tooltip("Zusammenfassung und Übersetzung")
+                    .tooltip(tr!("Zusammenfassung und Übersetzung", "Summary and translation"))
                     .response();
                 ui.dropdown_menu(&ai).children(|ui| {
-                    if ui.menu_item("Zusammenfassen").icon(IconName::Text).clicked() {
+                    if ui.menu_item(tr!("Zusammenfassen", "Summarize")).icon(IconName::Text).clicked() {
                         ai_action = Some(Ai::Summarize);
                     }
-                    ui.submenu("Übersetzen").children(|ui| {
-                        for language in TARGET_LANGUAGES {
-                            if ui.menu_item(language.trim_end_matches('e')).clicked() {
+                    ui.submenu(tr!("Übersetzen", "Translate")).children(|ui| {
+                        for (language, de, en) in TARGET_LANGUAGES {
+                            if ui.menu_item(if lang::english() { en } else { de }).clicked() {
                                 ai_action = Some(Ai::Translate(language));
                             }
                         }
                         ui.menu_separator();
-                        if ui.menu_item("Englisch über Whisper (neu transkribieren)").clicked() {
+                        if ui.menu_item(tr!("Englisch über Whisper (neu transkribieren)", "English through Whisper (transcribe again)")).clicked() {
                             ai_action = Some(Ai::WhisperEnglish);
                         }
                     });
                     if doc.translation.is_some() {
-                        let label = if *show_translation { "Original zeigen" } else { "Übersetzung zeigen" };
+                        let label = if *show_translation { tr!("Original zeigen", "Show original") } else { tr!("Übersetzung zeigen", "Show translation") };
                         if ui.menu_item(label).icon(IconName::Globe).clicked() {
                             *show_translation = !*show_translation;
                         }
@@ -1480,16 +1532,16 @@ impl Transcriber {
                     .icon(IconName::Percent)
                     .outline()
                     .disabled(empty || doc.names.is_empty())
-                    .tooltip("Gesprächsstatistik");
+                    .tooltip(tr!("Gesprächsstatistik", "Conversation statistics"));
                 if stats.clicked() {
                     ui.open_dialog("stats");
                 }
-                copy = ui.button("").icon(IconName::Copy).outline().disabled(empty).tooltip("Kopieren").clicked();
-                export = ui.button("Exportieren…").icon(IconName::Save).outline().disabled(empty).clicked();
+                copy = ui.button("").icon(IconName::Copy).outline().disabled(empty).tooltip(tr!("Kopieren", "Copy")).clicked();
+                export = ui.button(tr!("Exportieren…", "Export…")).icon(IconName::Save).outline().disabled(empty).clicked();
                 let into = if self.cloud_dir.is_empty() {
-                    "In der Cloud ablegen (erst den Cloud-Ordner wählen)".to_string()
+                    tr!("In der Cloud ablegen (erst den Cloud-Ordner wählen)", "Store in the cloud (choose the cloud folder first)").to_string()
                 } else {
-                    format!("In der Cloud ablegen: Protokoll, Aufnahme und Transkript nach {}", self.cloud_dir)
+                    tr!("In der Cloud ablegen: Protokoll, Aufnahme und Transkript nach {}", "Store in the cloud: minutes, recording and transcript into {}", self.cloud_dir)
                 };
                 store = ui
                     .button("")
@@ -1503,7 +1555,7 @@ impl Transcriber {
                     .icon(IconName::Close)
                     .ghost()
                     .disabled(!doc.finished)
-                    .tooltip("Schließen")
+                    .tooltip(tr!("Schließen", "Close"))
                     .clicked();
             });
             if !doc.names.is_empty() {
@@ -1518,8 +1570,11 @@ impl Transcriber {
                                 renamed |= ui.text_input(name).w(140).placeholder("Name").changed();
                                 ui.text(clock(time[i])).mono().muted().text_sm();
                                 if let Some(Some((voice, sim))) = doc.recognized.get(i) {
-                                    ui.badge("erkannt").success().tooltip(format!(
-                                        "Gelernte Stimme „{voice}“, Ähnlichkeit {sim:.2}"
+                                    ui.badge(tr!("erkannt", "recognized")).success().tooltip(tr!(
+                                        "Gelernte Stimme „{voice}“, Ähnlichkeit {sim:.2}",
+                                        "Learned voice “{voice}”, similarity {sim:.2}",
+                                        voice = voice,
+                                        sim = sim
                                     ));
                                 }
                                 if doc.finished {
@@ -1528,15 +1583,15 @@ impl Transcriber {
                                         .icon(IconName::ChevronDown)
                                         .ghost()
                                         .small()
-                                        .tooltip("Stimme speichern oder zusammenführen")
+                                        .tooltip(tr!("Stimme speichern oder zusammenführen", "Save voice or merge"))
                                         .response();
                                     ui.dropdown_menu(&more).children(|ui| {
-                                        if ui.menu_item("Als Stimme speichern").icon(IconName::UserPlus).clicked() {
+                                        if ui.menu_item(tr!("Als Stimme speichern", "Save as voice")).icon(IconName::UserPlus).clicked() {
                                             save_voice = Some(i);
                                         }
                                         if others.len() > 1 {
                                             ui.menu_separator();
-                                            ui.menu_label("Zusammenführen mit");
+                                            ui.menu_label(tr!("Zusammenführen mit", "Merge with"));
                                             for (j, other) in others.iter().enumerate() {
                                                 if j != i && ui.menu_item(other).clicked() {
                                                     merge = Some((i, j));
@@ -1564,7 +1619,7 @@ impl Transcriber {
             ui.separator();
             if doc.segments.is_empty() {
                 ui.column().fill().items_center().justify_center().children(|ui| {
-                    ui.text("Der Text erscheint hier, sobald die ersten Sätze erkannt sind.").muted();
+                    ui.text(tr!("Der Text erscheint hier, sobald die ersten Sätze erkannt sind.", "The text appears here as soon as the first sentences are recognized.")).muted();
                 });
                 return;
             }
@@ -1584,7 +1639,7 @@ impl Transcriber {
                             .ghost()
                             .small()
                             .disabled(!doc.finished || loading_audio)
-                            .tooltip("Ab hier abspielen");
+                            .tooltip(tr!("Ab hier abspielen", "Play from here"));
                         if time.clicked() {
                             play_from = Some(p.start);
                         }
@@ -1599,17 +1654,17 @@ impl Transcriber {
                                     .ghost()
                                     .small()
                                     .disabled(!doc.finished)
-                                    .tooltip("Anderem Sprecher zuordnen")
+                                    .tooltip(tr!("Anderem Sprecher zuordnen", "Assign to another speaker"))
                                     .response();
                                 ui.dropdown_menu(&name).children(|ui| {
-                                    ui.menu_label("Absatz zuordnen zu");
+                                    ui.menu_label(tr!("Absatz zuordnen zu", "Assign paragraph to"));
                                     for (j, other) in doc.names.iter().enumerate() {
                                         if j != sp && ui.menu_item(other).clicked() {
                                             reassign = Some((p.segments.clone(), j));
                                         }
                                     }
                                     ui.menu_separator();
-                                    if ui.menu_item("Neuer Sprecher").icon(IconName::UserPlus).clicked() {
+                                    if ui.menu_item(tr!("Neuer Sprecher", "New speaker")).icon(IconName::UserPlus).clicked() {
                                         add_speaker = Some(p.segments.clone());
                                     }
                                 });
@@ -1617,8 +1672,8 @@ impl Transcriber {
                                 let others = doc.overlaps(p);
                                 if !others.is_empty() {
                                     let names: Vec<&str> = others.iter().map(|&o| doc.name(o)).collect();
-                                    ui.badge(format_args!("überlappend: {}", names.join(", ")))
-                                        .tooltip("Hier reden mehrere gleichzeitig; Text der anderen kann fehlen oder vermischt sein");
+                                    ui.badge(tr!("überlappend: {}", "overlapping: {}", names.join(", ")))
+                                        .tooltip(tr!("Hier reden mehrere gleichzeitig; Text der anderen kann fehlen oder vermischt sein", "Several people talk at once here; the others' words may be missing or mixed in"));
                                 }
                             }
                             ui.spacer();
@@ -1630,19 +1685,19 @@ impl Transcriber {
                                     .icon(IconName::Refresh)
                                     .ghost()
                                     .small()
-                                    .tooltip("Neu transkribieren")
+                                    .tooltip(tr!("Neu transkribieren", "Transcribe again"))
                                     .response();
                                 ui.dropdown_menu(&again).children(|ui| {
-                                    ui.menu_label("Neu transkribieren mit");
+                                    ui.menu_label(tr!("Neu transkribieren mit", "Transcribe again with"));
                                     for model in &downloaded {
-                                        if ui.menu_item(model.name).clicked() {
+                                        if ui.menu_item(model.label()).clicked() {
                                             redo = Some((p.segments.clone(), *model));
                                         }
                                     }
                                 });
                             }
                             if doc.finished && !editing_this {
-                                let edit = ui.button("").icon(IconName::Edit).ghost().small().tooltip("Text bearbeiten");
+                                let edit = ui.button("").icon(IconName::Edit).ghost().small().tooltip(tr!("Text bearbeiten", "Edit text"));
                                 if edit.clicked() {
                                     start_edit = Some((p.segments.start, doc.text_of(p)));
                                 }
@@ -1652,10 +1707,10 @@ impl Transcriber {
                             Some((_, text)) => {
                                 ui.text_input(text).multiline(3).max_rows(12).autofocus();
                                 ui.row().gap(8).children(|ui| {
-                                    if ui.button("Übernehmen").primary().small().clicked() {
+                                    if ui.button(tr!("Übernehmen", "Apply")).primary().small().clicked() {
                                         finish_edit = Some(true);
                                     }
-                                    if ui.button("Abbrechen").ghost().small().clicked() {
+                                    if ui.button(tr!("Abbrechen", "Cancel")).ghost().small().clicked() {
                                         finish_edit = Some(false);
                                     }
                                 });
@@ -1699,7 +1754,7 @@ impl Transcriber {
         if let Some(range) = add_speaker {
             if let Some(doc) = self.doc.as_mut() {
                 doc.new_speaker(range);
-                ui.toast("Neuer Sprecher angelegt; oben umbenennen");
+                ui.toast(tr!("Neuer Sprecher angelegt; oben umbenennen", "New speaker added; rename it above"));
             }
         }
         if let Some((range, model)) = redo {
@@ -1771,7 +1826,7 @@ impl Transcriber {
             let doc = self.doc.as_mut().unwrap();
             let (from_name, into_name) = (doc.names[from].clone(), doc.names[into].clone());
             doc.merge(from, into);
-            ui.toast(format_args!("{from_name} mit {into_name} zusammengeführt"));
+            ui.toast(tr!("{from_name} mit {into_name} zusammengeführt", "{from_name} merged into {into_name}", from_name = from_name, into_name = into_name));
         }
         if let Some((segments, speaker)) = reassign {
             self.doc.as_mut().unwrap().reassign(segments, speaker);
@@ -1779,21 +1834,21 @@ impl Transcriber {
         if let Some(speaker) = save_voice {
             let doc = self.doc.as_ref().unwrap();
             match doc.voice_of(speaker) {
-                Some(voice) if voice.name.is_empty() => self.error = Some("Bitte dem Sprecher zuerst einen Namen geben.".into()),
+                Some(voice) if voice.name.is_empty() => self.error = Some(tr!("Bitte dem Sprecher zuerst einen Namen geben.", "Please give the speaker a name first.").into()),
                 Some(voice) => match voices::save(&voice) {
                     Ok(()) => {
-                        ui.toast(format_args!("Stimme „{}“ gespeichert", voice.name));
+                        ui.toast(tr!("Stimme „{}“ gespeichert", "Voice “{}” saved", voice.name));
                         self.voices = voices::load();
                     }
-                    Err(e) => self.error = Some(format!("Stimme speichern: {e:#}")),
+                    Err(e) => self.error = Some(tr!("Stimme speichern: {e:#}", "Saving the voice: {e:#}", e = e)),
                 },
-                None => self.error = Some("Für diesen Sprecher gibt es keine Stimmdaten.".into()),
+                None => self.error = Some(tr!("Für diesen Sprecher gibt es keine Stimmdaten.", "There is no voice data for this speaker.").into()),
             }
         }
         let doc = self.doc.as_ref().unwrap();
         if copy {
             ui.copy_text(doc.export("txt"));
-            ui.toast("In die Zwischenablage kopiert");
+            ui.toast(tr!("In die Zwischenablage kopiert", "Copied to the clipboard"));
         }
         if export {
             let stem = doc.source.file_stem().map(|s| s.to_string_lossy().into_owned());
@@ -1804,7 +1859,7 @@ impl Transcriber {
                 .filter("Word", &["docx"])
                 .filter("PDF", &["pdf"])
                 .filter("Markdown", &["md"])
-                .filter("Untertitel (SRT)", &["srt"]);
+                .filter(tr!("Untertitel (SRT)", "Subtitles (SRT)"), &["srt"]);
             ui.show_file_dialog("export", dialog);
         }
         if let Some(path) = ui.file_dialog_result("export").and_then(|p| p.first()).cloned() {
@@ -1816,15 +1871,15 @@ impl Transcriber {
             };
             match written {
                 Ok(()) => {
-                    ui.toast(format_args!("Gespeichert: {}", path.display()));
+                    ui.toast(tr!("Gespeichert: {}", "Saved: {}", path.display()));
                 }
-                Err(e) => self.error = Some(format!("Speichern: {e}")),
+                Err(e) => self.error = Some(tr!("Speichern: {e}", "Saving: {e}", e = e)),
             }
         }
         if store {
             if self.cloud_dir.is_empty() {
                 self.store_when_chosen = true;
-                ui.show_file_dialog("cloud", FileDialog::open_folder().title("Cloud-Ordner wählen"));
+                ui.show_file_dialog("cloud", FileDialog::open_folder().title(tr!("Cloud-Ordner wählen", "Choose the cloud folder")));
             } else {
                 self.store(ui);
             }
@@ -1840,7 +1895,7 @@ impl Transcriber {
         let bundle = match cloud::bundle(doc, self.export_unsure) {
             Ok(bundle) => bundle,
             Err(e) => {
-                self.error = Some(format!("Ablegen: {e:#}"));
+                self.error = Some(tr!("Ablegen: {e:#}", "Storing: {e:#}", e = e));
                 return;
             }
         };
@@ -1860,14 +1915,15 @@ impl Transcriber {
         let terms = self.terms();
         let alternatives = llm::similar_terms(&original, &terms);
         let (notify, backend, id) = (self.notify(ui), self.backend(), (click.segment, click.word));
-        let question = format!(
+        let question = tr!(
             "Satz: {}\nFraglich: »{}«\nFachbegriffe: {}",
+            "Sentence: {}\nUncertain: “{}”\nTerms: {}",
             context,
             original,
-            if terms.trim().is_empty() { "keine" } else { terms.as_str() }
+            if terms.trim().is_empty() { tr!("keine", "none") } else { terms.as_str() }
         );
         std::thread::spawn(move || {
-            let answer = backend.ask(llm::ALTERNATIVES_PROMPT, &question, |_| {});
+            let answer = backend.ask(llm::alternatives_prompt(), &question, |_| {});
             let found = answer.map(|a| {
                 a.lines()
                     .map(|l| l.trim().trim_start_matches(['-', '*', '•']).trim().trim_matches(['»', '«', '"']).to_string())
@@ -1945,40 +2001,40 @@ impl Transcriber {
             .doc
             .as_ref()
             .and_then(|d| doc::Doc { details: doc::Details::default(), source: d.source.clone(), ..doc::Doc::default() }.began())
-            .map_or("z. B. 11.12.2026 14:00".into(), |t| t.format(doc::START_FORMAT).to_string());
+            .map_or(tr!("z. B. 11.12.2026 14:00", "e.g. 2026-12-11 14:00").into(), |t| t.format(doc::start_format()).to_string());
         let unreadable = !details.start.trim().is_empty() && details.start().is_none();
         let mut save = false;
         let mut cancel = false;
-        ui.dialog("details").title("Name und Details").children(|ui| {
+        ui.dialog("details").title(tr!("Name und Details", "Name and details")).children(|ui| {
             ui.column().w(480).gap(12).children(|ui| {
                 ui.field("Name").children(|ui| {
                     ui.text_input(&mut details.title).placeholder(&fallback).w_fill().autofocus();
                 });
-                ui.field("Beginn")
-                    .description("TT.MM.JJJJ HH:MM; bei eigenen Aufnahmen ist er schon bekannt")
+                ui.field(tr!("Beginn", "Start"))
+                    .description(tr!("TT.MM.JJJJ HH:MM; bei eigenen Aufnahmen ist er schon bekannt", "YYYY-MM-DD HH:MM; known already for the app's own recordings"))
                     .children(|ui| {
                         ui.text_input(&mut details.start).placeholder(&began).w_fill();
                     });
                 ui.row().w_fill().gap(10).children(|ui| {
-                    ui.field("Ort").children(|ui| {
-                        ui.text_input(&mut details.place).placeholder("z. B. Vereinsheim").w_fill();
+                    ui.field(tr!("Ort", "Place")).children(|ui| {
+                        ui.text_input(&mut details.place).placeholder(tr!("z. B. Vereinsheim", "e.g. club house")).w_fill();
                     });
-                    ui.field("Anlass").children(|ui| {
-                        ui.text_input(&mut details.occasion).placeholder("z. B. Abteilungssitzung").w_fill();
+                    ui.field(tr!("Anlass", "Occasion")).children(|ui| {
+                        ui.text_input(&mut details.occasion).placeholder(tr!("z. B. Abteilungssitzung", "e.g. department meeting")).w_fill();
                     });
                 });
-                ui.field("Schlagwörter").description("Durch Kommas getrennt").children(|ui| {
-                    ui.text_input(&mut details.tags).placeholder("z. B. KSK-Cup, Ehrungen").w_fill();
+                ui.field(tr!("Schlagwörter", "Keywords")).description(tr!("Durch Kommas getrennt", "Separated by commas")).children(|ui| {
+                    ui.text_input(&mut details.tags).placeholder(tr!("z. B. KSK-Cup, Ehrungen", "e.g. budget, hiring")).w_fill();
                 });
-                ui.field("Notizen").children(|ui| {
+                ui.field(tr!("Notizen", "Notes")).children(|ui| {
                     ui.text_input(&mut details.notes).multiline(4).w_fill();
                 });
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.spacer();
-                    if ui.button("Abbrechen").ghost().clicked() {
+                    if ui.button(tr!("Abbrechen", "Cancel")).ghost().clicked() {
                         cancel = true;
                     }
-                    save = ui.button("Speichern").primary().disabled(unreadable).clicked();
+                    save = ui.button(tr!("Speichern", "Save")).primary().disabled(unreadable).clicked();
                 });
             });
         });
@@ -1999,7 +2055,7 @@ impl Transcriber {
         let Some(c) = &mut self.correction else { return };
         let mut chosen: Option<String> = None;
         let mut replay = false;
-        ui.dialog("correct").title("Wort korrigieren").children(|ui| {
+        ui.dialog("correct").title(tr!("Wort korrigieren", "Correct the word")).children(|ui| {
             ui.column().w(460).gap(12).children(|ui| {
                 ui.rich_text::<()>(|t| {
                     for (i, word) in c.context.split(' ').enumerate() {
@@ -2014,8 +2070,8 @@ impl Transcriber {
                     }
                 })
                 .muted();
-                replay = ui.button("Stelle anhören").icon(IconName::Play).outline().small().clicked();
-                ui.text("Vorschläge").font_weight(FontWeight::SEMIBOLD).text_sm();
+                replay = ui.button(tr!("Stelle anhören", "Listen to the passage")).icon(IconName::Play).outline().small().clicked();
+                ui.text(tr!("Vorschläge", "Suggestions")).font_weight(FontWeight::SEMIBOLD).text_sm();
                 ui.flow().w_fill().gap(8).children(|ui| {
                     for a in &c.alternatives {
                         if ui.button(a).outline().clicked() {
@@ -2024,19 +2080,19 @@ impl Transcriber {
                     }
                     if c.loading {
                         ui.spinner();
-                        ui.text("Sprachmodell sucht…").muted().text_sm();
+                        ui.text(tr!("Sprachmodell sucht…", "Language model is searching…")).muted().text_sm();
                     } else if c.alternatives.is_empty() {
-                        ui.text("Keine Vorschläge gefunden").muted().text_sm();
+                        ui.text(tr!("Keine Vorschläge gefunden", "No suggestions found")).muted().text_sm();
                     }
                 });
                 ui.row().w_fill().gap(8).children(|ui| {
-                    let input = ui.text_input(&mut c.custom).placeholder("Eigene Korrektur").w_fill().response();
-                    let ok = ui.button("Übernehmen").primary().disabled(c.custom.trim().is_empty()).clicked();
+                    let input = ui.text_input(&mut c.custom).placeholder(tr!("Eigene Korrektur", "Own correction")).w_fill().response();
+                    let ok = ui.button(tr!("Übernehmen", "Apply")).primary().disabled(c.custom.trim().is_empty()).clicked();
                     if (ok || input.submitted()) && !c.custom.trim().is_empty() {
                         chosen = Some(c.custom.clone());
                     }
                 });
-                if ui.button("Wort ist richtig").ghost().small().clicked() {
+                if ui.button(tr!("Wort ist richtig", "Word is right")).ghost().small().clicked() {
                     chosen = Some(c.original.clone());
                 }
             });
@@ -2101,10 +2157,10 @@ impl Transcriber {
     fn summarize(&mut self, ui: &Ui<'_>) {
         let Some(doc) = self.doc.as_ref().filter(|d| d.finished) else { return };
         let (text, id, backend, notify) = (llm::transcript_text(doc), doc.id.clone(), self.backend(), self.notify(ui));
-        self.ai_status = Some("Zusammenfassung wird vorbereitet…".into());
+        self.ai_status = Some(tr!("Zusammenfassung wird vorbereitet…", "Preparing the summary…").into());
         std::thread::spawn(move || {
             let status = |s: String| notify.send(Event::AiStatus(id.clone(), s));
-            let result = backend.ask(llm::SUMMARY_PROMPT, &text, status);
+            let result = backend.ask(llm::summary_prompt(), &text, status);
             notify.send(Event::Summary(id, result));
         });
     }
@@ -2115,7 +2171,7 @@ impl Transcriber {
         let paragraphs: Vec<(usize, String)> =
             doc.paragraphs().iter().map(|p| (p.segments.start, doc.text_of(p).replace('\n', " "))).collect();
         let (id, backend, notify) = (doc.id.clone(), self.backend(), self.notify(ui));
-        self.ai_status = Some("Übersetzung wird vorbereitet…".into());
+        self.ai_status = Some(tr!("Übersetzung wird vorbereitet…", "Preparing the translation…").into());
         std::thread::spawn(move || {
             let result = (|| {
                 let batches: Vec<&[(usize, String)]> = paragraphs.chunks(TRANSLATION_BATCH).collect();
@@ -2123,9 +2179,9 @@ impl Transcriber {
                 for (b, batch) in batches.iter().enumerate() {
                     let lines: Vec<String> =
                         batch.iter().enumerate().map(|(i, (_, text))| format!("{}: {text}", i + 1)).collect();
-                    let progress = format!("Übersetzung {} von {}…", b + 1, batches.len());
+                    let progress = tr!("Übersetzung {} von {}…", "Translation {} of {}…", b + 1, batches.len());
                     let status = |s: String| {
-                        let s = if s.ends_with("schreibt…") { progress.clone() } else { s };
+                        let s = if s.ends_with("schreibt…") || s.ends_with("writing…") { progress.clone() } else { s };
                         notify.send(Event::AiStatus(id.clone(), s));
                     };
                     let answer = backend.ask(&llm::translation_prompt(language), &lines.join("\n"), status)?;
@@ -2158,7 +2214,7 @@ impl Transcriber {
                 doc.dirty = false;
                 self.history = doc::history();
             }
-            Err(e) => self.error = Some(format!("Verlauf speichern: {e:#}")),
+            Err(e) => self.error = Some(tr!("Verlauf speichern: {e:#}", "Saving the history: {e:#}", e = e)),
         }
     }
 
@@ -2178,11 +2234,11 @@ impl Transcriber {
                 ui.text("Transcriber").text_size(18).font_weight(FontWeight::SEMIBOLD);
             });
             ui.row().px(8).children(|ui| {
-                ui.text("Verlauf").muted().text_sm().font_weight(FontWeight::SEMIBOLD);
+                ui.text(tr!("Verlauf", "History")).muted().text_sm().font_weight(FontWeight::SEMIBOLD);
             });
             if self.history.is_empty() {
                 ui.row().px(8).children(|ui| {
-                    ui.text("Fertige Transkripte erscheinen hier.").muted().text_sm();
+                    ui.text(tr!("Fertige Transkripte erscheinen hier.", "Finished transcripts appear here.")).muted().text_sm();
                 });
             }
             ui.scroll().fill().gap(2).children(|ui| {
@@ -2203,14 +2259,18 @@ impl Transcriber {
                             ui.text(&entry.title).font_weight(FontWeight::MEDIUM).truncate();
                             // A recording's title is its date already.
                             let mut meta = match entry.created() {
-                                Some(c) if !entry.title.starts_with("Aufnahme ") => {
-                                    c.format(if group == "Heute" { "%H:%M · " } else { "%d.%m. %H:%M · " }).to_string()
+                                Some(c) if !entry.title.starts_with("Aufnahme ") && !entry.title.starts_with("Recording ") => {
+                                    if c.date() == today {
+                                        c.format("%H:%M · ").to_string()
+                                    } else {
+                                        format!("{} {} · ", day(c), c.format("%H:%M"))
+                                    }
                                 }
                                 _ => String::new(),
                             };
                             meta.push_str(&clock(entry.duration));
                             if entry.speakers > 0 {
-                                let _ = write!(meta, " · {} Sprecher", entry.speakers);
+                                meta.push_str(&tr!(" · {} Sprecher", " · {} speakers", entry.speakers));
                             }
                             ui.text(meta).muted().text_sm();
                             if !entry.preview.is_empty() {
@@ -2221,7 +2281,7 @@ impl Transcriber {
                             open = Some(entry.id.clone());
                         }
                         ui.context_menu(&item).children(|ui| {
-                            if ui.menu_item("Aus dem Verlauf löschen").icon(IconName::Trash).danger().clicked() {
+                            if ui.menu_item(tr!("Aus dem Verlauf löschen", "Delete from the history")).icon(IconName::Trash).danger().clicked() {
                                 delete = Some(entry.id.clone());
                             }
                         });
@@ -2239,7 +2299,7 @@ impl Transcriber {
                     self.paused_at = None;
                     self.load_audio(ui);
                 }
-                Err(e) => self.error = Some(format!("Verlauf laden: {e:#}")),
+                Err(e) => self.error = Some(tr!("Verlauf laden: {e:#}", "Loading the history: {e:#}", e = e)),
             }
         }
         if let Some(id) = delete {
@@ -2249,7 +2309,7 @@ impl Transcriber {
             }
             match doc::delete(&id) {
                 Ok(()) => self.history = doc::history(),
-                Err(e) => self.error = Some(format!("Löschen: {e:#}")),
+                Err(e) => self.error = Some(tr!("Löschen: {e:#}", "Deleting: {e:#}", e = e)),
             }
         }
     }
@@ -2272,18 +2332,18 @@ impl Transcriber {
                             let color = if paused { p.theme().muted_foreground } else { red };
                             p.rounded(Rect::new(0.0, 0.0, 10.0, 10.0), 5.0, color);
                         });
-                        ui.text(if paused { "Pausiert" } else { "Aufnahme läuft" }).muted().text_sm();
+                        ui.text(if paused { tr!("Pausiert", "Paused") } else { tr!("Aufnahme läuft", "Recording") }).muted().text_sm();
                     });
                     ui.text(clock(elapsed)).mono().text_size(40).font_weight(FontWeight::SEMIBOLD);
                 });
                 ui.column().w_fill().children(|ui| {
                     level_meter(ui, &self.levels, cpui::Sizing::FILL, 48.0);
                 });
-                let (label, icon) = if paused { ("Fortsetzen", IconName::Play) } else { ("Pause", IconName::Pause) };
+                let (label, icon) = if paused { (tr!("Fortsetzen", "Resume"), IconName::Play) } else { ("Pause", IconName::Pause) };
                 toggle = ui.button(label).icon(icon).outline().large().clicked();
-                stop = ui.button("Stopp").icon(IconName::Stop).danger().large().clicked();
+                stop = ui.button(tr!("Stopp", "Stop")).icon(IconName::Stop).danger().large().clicked();
             });
-            ui.text("Der Text erscheint unten schon während der Aufnahme; nach dem Stopp wird alles noch einmal mit Sprechern transkribiert.")
+            ui.text(tr!("Der Text erscheint unten schon während der Aufnahme; nach dem Stopp wird alles noch einmal mit Sprechern transkribiert.", "The text appears below while recording; after stopping, everything is transcribed again with speakers."))
                 .muted()
                 .text_sm();
         });
@@ -2298,7 +2358,7 @@ impl Transcriber {
 
 /// Speaking shares as bars, with turns, longest turn, words and interruptions per speaker.
 fn statistics_dialog(ui: &mut Ui<'_>, doc: &Doc) {
-    ui.dialog("stats").title("Gesprächsstatistik").children(|ui| {
+    ui.dialog("stats").title(tr!("Gesprächsstatistik", "Conversation statistics")).children(|ui| {
         let stats = doc.statistics();
         ui.column().w(460).gap(14).children(|ui| {
             for (i, s) in stats.iter().enumerate() {
@@ -2308,7 +2368,7 @@ fn statistics_dialog(ui: &mut Ui<'_>, doc: &Doc) {
                             speaker_dot(ui, i);
                             ui.text(doc.name(i)).font_weight(FontWeight::SEMIBOLD);
                             ui.spacer();
-                            ui.text(format_args!("{:.0} % · {}", s.share * 100.0, clock(s.time))).mono().text_sm();
+                            ui.text(format_args!("{} · {}", percent(s.share), clock(s.time))).mono().text_sm();
                         });
                         let share = s.share;
                         ui.canvas(cpui::Sizing::FILL, 8).paint(|p| {
@@ -2317,13 +2377,20 @@ fn statistics_dialog(ui: &mut Ui<'_>, doc: &Doc) {
                             p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, track);
                             p.rounded(Rect::new(0.0, 0.0, (w * share).max(h), h), 4.0, speaker_color(i));
                         });
-                        let turns = if s.turns == 1 { "Beitrag" } else { "Beiträge" };
-                        ui.text(format_args!(
+                        let turns = match (s.turns == 1, lang::english()) {
+                            (true, false) => "Beitrag",
+                            (false, false) => "Beiträge",
+                            (true, true) => "turn",
+                            (false, true) => "turns",
+                        };
+                        ui.text(tr!(
                             "{} {turns} · längster {} · {} Wörter · {}× dazwischengeredet",
+                            "{} {turns} · longest {} · {} words · {}× interrupted",
                             s.turns,
                             clock(s.longest),
                             s.words,
-                            s.interruptions
+                            s.interruptions,
+                            turns = turns
                         ))
                         .muted()
                         .text_sm();
@@ -2345,19 +2412,19 @@ enum Playback {
 fn playback_row(ui: &mut Ui<'_>, at: Option<f32>, duration: f32, playing: bool) -> Option<Playback> {
     let mut action = None;
     ui.row().w_fill().px(20).pb(6).gap(4).items_center().children(|ui| {
-        let (label, icon) = if playing { ("Pause", IconName::Pause) } else { ("Abspielen", IconName::Play) };
-        if ui.button(label).icon(icon).outline().small().tooltip("Leertaste").clicked() {
+        let (label, icon) = if playing { ("Pause", IconName::Pause) } else { (tr!("Abspielen", "Play"), IconName::Play) };
+        if ui.button(label).icon(icon).outline().small().tooltip(tr!("Leertaste", "Space")).clicked() {
             action = Some(Playback::Toggle);
         }
-        if ui.button("").icon(IconName::SkipBack).ghost().small().tooltip("10 Sekunden zurück").clicked() {
+        if ui.button("").icon(IconName::SkipBack).ghost().small().tooltip(tr!("10 Sekunden zurück", "Back 10 seconds")).clicked() {
             action = Some(Playback::Skip(-10.0));
         }
-        if ui.button("").icon(IconName::SkipForward).ghost().small().tooltip("10 Sekunden vor").clicked() {
+        if ui.button("").icon(IconName::SkipForward).ghost().small().tooltip(tr!("10 Sekunden vor", "Forward 10 seconds")).clicked() {
             action = Some(Playback::Skip(10.0));
         }
         ui.text(format_args!("{} / {}", clock(at.unwrap_or(0.0)), clock(duration))).mono().muted().text_sm();
         ui.spacer();
-        ui.text("Klick auf ein Wort spielt ab dort").muted().text_sm();
+        ui.text(tr!("Klick auf ein Wort spielt ab dort", "Click a word to play from there")).muted().text_sm();
     });
     action
 }
@@ -2525,13 +2592,13 @@ impl Transcriber {
         let mut delete: Option<String> = None;
         let mut start = false;
         let mut stop = false;
-        ui.dialog("voices").title("Stimmen").children(|ui| {
+        ui.dialog("voices").title(tr!("Stimmen", "Voices")).children(|ui| {
             ui.column().w(460).gap(12).children(|ui| {
-                ui.text("Gelernte Stimmen bekommen in Transkripten automatisch ihren Namen.")
+                ui.text(tr!("Gelernte Stimmen bekommen in Transkripten automatisch ihren Namen.", "Learned voices get their name in transcripts automatically."))
                     .muted()
                     .text_sm();
                 if self.voices.is_empty() {
-                    ui.text("Noch keine Stimme gelernt.").muted();
+                    ui.text(tr!("Noch keine Stimme gelernt.", "No voice learned yet.")).muted();
                 }
                 for voice in &self.voices {
                     ui.key(&voice.name, |ui| {
@@ -2539,15 +2606,15 @@ impl Transcriber {
                             ui.icon(IconName::User);
                             ui.text(&voice.name);
                             ui.spacer();
-                            if ui.button("").icon(IconName::Trash).ghost().small().tooltip("Löschen").clicked() {
+                            if ui.button("").icon(IconName::Trash).ghost().small().tooltip(tr!("Löschen", "Delete")).clicked() {
                                 delete = Some(voice.name.clone());
                             }
                         });
                     });
                 }
                 ui.separator();
-                ui.text("Neue Stimme").font_weight(FontWeight::SEMIBOLD);
-                ui.text("Etwa 30 Sekunden frei sprechen oder etwas vorlesen, möglichst mit dem Mikrofon, das du sonst auch nutzt.")
+                ui.text(tr!("Neue Stimme", "New voice")).font_weight(FontWeight::SEMIBOLD);
+                ui.text(tr!("Etwa 30 Sekunden frei sprechen oder etwas vorlesen, möglichst mit dem Mikrofon, das du sonst auch nutzt.", "Speak freely or read something aloud for about 30 seconds, ideally with the microphone you usually use."))
                     .muted()
                     .text_sm();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -2557,7 +2624,7 @@ impl Transcriber {
                         .disabled(self.voice_recording.is_some() || self.learning);
                     match &self.voice_recording {
                         Some(r) => {
-                            let label = format!("Stopp  {}", clock(r.elapsed().as_secs_f32()));
+                            let label = tr!("Stopp  {}", "Stop  {}", clock(r.elapsed().as_secs_f32()));
                             stop = ui.button(label).icon(IconName::Stop).danger().clicked();
                         }
                         None => {
@@ -2565,7 +2632,7 @@ impl Transcriber {
                                 || self.learning
                                 || self.recording.is_some();
                             start = ui
-                                .button("Aufnehmen")
+                                .button(tr!("Aufnehmen", "Record"))
                                 .icon(IconName::Mic)
                                 .primary()
                                 .loading(self.learning)
@@ -2578,14 +2645,14 @@ impl Transcriber {
                     level_meter(ui, &self.levels, 240.0, 32.0);
                 }
                 if self.learning {
-                    ui.text("Stimme wird gelernt…").muted().text_sm();
+                    ui.text(tr!("Stimme wird gelernt…", "Learning the voice…")).muted().text_sm();
                 }
             });
         });
         if let Some(name) = delete {
             match voices::delete(&name) {
                 Ok(()) => self.voices = voices::load(),
-                Err(e) => self.error = Some(format!("Stimme löschen: {e:#}")),
+                Err(e) => self.error = Some(tr!("Stimme löschen: {e:#}", "Deleting the voice: {e:#}", e = e)),
             }
         }
         if start {
@@ -2618,7 +2685,7 @@ fn progress_line(ui: &mut Ui<'_>, label: &str, fraction: f32, waiting: Option<&s
             None => {
                 ui.progress(fraction as f64).w_fill();
                 ui.column().w(44).items_end().children(|ui| {
-                    ui.text(format_args!("{:.0} %", fraction * 100.0)).mono().text_sm();
+                    ui.text(percent(fraction)).mono().text_sm();
                 });
             }
         }
@@ -2638,10 +2705,10 @@ fn certainty(ui: &mut Ui<'_>, doc: &Doc, paragraph: &Paragraph, speaker: usize) 
     let tip = ranked
         .iter()
         .take(3)
-        .map(|(sp, p)| format!("{}: {:.0} %", doc.name(*sp), p * 100.0))
+        .map(|(sp, p)| format!("{}: {}", doc.name(*sp), percent(*p)))
         .collect::<Vec<_>>()
         .join("\n");
-    ui.badge(format_args!("unsicher · {:.0} %", p * 100.0)).warning().tooltip(tip);
+    ui.badge(tr!("unsicher · {}", "uncertain · {}", percent(p))).warning().tooltip(tip);
 }
 
 fn speaker_dot(ui: &mut Ui<'_>, speaker: usize) {
@@ -2775,7 +2842,8 @@ fn main() -> Result<(), cpui::Error> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let cwd = std::env::current_dir().unwrap_or_default();
     // The app id matches the start menu entry, transcriber.desktop, so the desktop shows its icon.
-    let mut options = Options::new("Transcriber").app_id("transcriber").size(1320, 860).min_size(1080, 600);
+    lang::set(&settings::load().interface);
+    let mut options = Options::new("Transcriber").locale(lang::locale()).app_id("transcriber").size(1320, 860).min_size(1080, 600);
     if let Ok(icon) = cpui::Bitmap::from_png(include_bytes!("../assets/transcriber-64.png")) {
         options = options.icon(icon);
     }
@@ -2866,6 +2934,9 @@ mod finished_tests {
     #[test]
     #[ignore]
     fn snapshot_finished() {
+        if let Ok(language) = std::env::var("TRANSCRIBER_LANG") {
+            lang::set(&language);
+        }
         let mut app = Transcriber { open_at_start: None, ..Transcriber::default() };
         let lines = [
             (0, 0.97, "Guten Morgen, wir fangen mit dem Budget an. Das letzte Quartal lag über dem Plan."),

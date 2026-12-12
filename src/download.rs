@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+use crate::tr;
 
 /// Where models, recordings, voices, history and settings live; `TRANSCRIBER_DATA` moves it,
 /// as tests do to keep out of the real history.
@@ -34,9 +35,9 @@ pub fn file_sha256(path: &Path) -> Result<String> {
 /// Downloads `url` to `target` through a `.part` file, reporting the fraction done. With
 /// `sha256`, a file whose checksum differs is deleted and the download fails.
 pub fn download(url: &str, target: &Path, sha256: Option<&str>, mut progress: impl FnMut(f32)) -> Result<()> {
-    std::fs::create_dir_all(target.parent().context("Zielpfad ohne Ordner")?)?;
+    std::fs::create_dir_all(target.parent().context(tr!("Zielpfad ohne Ordner", "Target path without a folder"))?)?;
     let partial = target.with_extension("part");
-    let response = ureq::get(url).call().with_context(|| format!("Download von {url}"))?;
+    let response = ureq::get(url).call().with_context(|| tr!("Download von {}", "Download of {}", url))?;
     let total: Option<u64> = response.header("Content-Length").and_then(|v| v.parse().ok());
     let mut reader = response.into_reader();
     let mut file = std::io::BufWriter::new(std::fs::File::create(&partial)?);
@@ -59,13 +60,20 @@ pub fn download(url: &str, target: &Path, sha256: Option<&str>, mut progress: im
     file.flush()?;
     drop(file);
     if let Some(total) = total.filter(|&t| done < t) {
-        bail!("Download unvollständig ({done} von {total} Bytes)");
+        bail!("{}", tr!("Download unvollständig ({} von {} Bytes)", "Download incomplete ({} of {} bytes)", done, total));
     }
     if let Some(expected) = sha256 {
         let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if actual != expected {
             let _ = std::fs::remove_file(&partial);
-            bail!("Prüfsumme von {url} stimmt nicht (beschädigt oder verändert); Datei verworfen");
+            bail!(
+                "{}",
+                tr!(
+                    "Prüfsumme von {} stimmt nicht (beschädigt oder verändert); Datei verworfen",
+                    "Checksum of {} does not match (damaged or changed); file discarded",
+                    url
+                )
+            );
         }
     }
     std::fs::rename(&partial, target)?;

@@ -12,6 +12,7 @@ use sherpa_rs::sherpa_rs_sys as sys;
 
 use crate::download::{data_dir, download};
 use crate::transcribe::{Segment, Word};
+use crate::tr;
 
 /// A piece shorter than this, or with fewer words, stays with its neighbor when a segment is
 /// split at a change of speaker: single words are too short to tell voices apart.
@@ -64,9 +65,9 @@ pub fn ensure_models(mut progress: impl FnMut(f32)) -> Result<()> {
             .arg("-C")
             .arg(models_dir())
             .status()
-            .context("tar konnte nicht gestartet werden")?;
+            .context(tr!("tar konnte nicht gestartet werden", "Could not start tar"))?;
         if !status.success() || !segmentation_model().is_file() {
-            bail!("Segmentierungsmodell konnte nicht entpackt werden");
+            bail!("{}", tr!("Segmentierungsmodell konnte nicht entpackt werden", "Could not unpack the segmentation model"));
         }
         let _ = std::fs::remove_file(archive);
     }
@@ -126,7 +127,7 @@ pub fn diarize(audio: &[f32], speakers: Option<u32>, progress: impl FnMut(f32)) 
     unsafe {
         let sd = sys::SherpaOnnxCreateOfflineSpeakerDiarization(&config);
         if sd.is_null() {
-            bail!("Sprechererkennung konnte nicht initialisiert werden");
+            bail!("{}", tr!("Sprechererkennung konnte nicht initialisiert werden", "Could not start the speaker recognition"));
         }
         let mut progress = progress;
         let mut progress: &mut dyn FnMut(f32) = &mut progress;
@@ -167,7 +168,7 @@ pub fn diarize(audio: &[f32], speakers: Option<u32>, progress: impl FnMut(f32)) 
 }
 
 fn path_cstring(path: PathBuf) -> Result<CString> {
-    Ok(CString::new(path.to_str().context("Pfad ist kein UTF-8")?)?)
+    Ok(CString::new(path.to_str().context(tr!("Pfad ist kein UTF-8", "Path is not UTF-8"))?)?)
 }
 
 /// The speaker who talks longest during `start..end`, or the nearest one if nobody does.

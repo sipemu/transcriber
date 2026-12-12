@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use sherpa_rs::sherpa_rs_sys as sys;
 
 use crate::transcribe::Segment;
+use crate::tr;
 
 /// Segments shorter than this carry too little voice for a reliable embedding.
 const MIN_EMBEDDING_SECONDS: f32 = 1.0;
@@ -34,7 +35,7 @@ pub fn embed_segments(
     model: &std::path::Path,
     mut progress: impl FnMut(f32),
 ) -> Result<Vec<Option<Vec<f32>>>> {
-    let model = CString::new(model.to_str().context("Pfad ist kein UTF-8")?)?;
+    let model = CString::new(model.to_str().context(tr!("Pfad ist kein UTF-8", "Path is not UTF-8"))?)?;
     let provider = CString::new(crate::diarize::provider()).unwrap();
     let config = sys::SherpaOnnxSpeakerEmbeddingExtractorConfig {
         model: model.as_ptr(),
@@ -47,7 +48,7 @@ pub fn embed_segments(
     unsafe {
         let extractor = sys::SherpaOnnxCreateSpeakerEmbeddingExtractor(&config);
         if extractor.is_null() {
-            bail!("Sprechermerkmale: Modell konnte nicht geladen werden");
+            bail!("{}", tr!("Sprechermerkmale: Modell konnte nicht geladen werden", "Voice features: could not load the model"));
         }
         let dim = sys::SherpaOnnxSpeakerEmbeddingExtractorDim(extractor) as usize;
         for (i, s) in segments.iter().enumerate() {

@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use crate::download::data_dir;
 use crate::transcribe::{Segment, load_audio};
 use crate::{diarize, speakers};
+use crate::tr;
 
 /// A speaker is a learned voice when their mean embeddings are at least this similar (cosine).
 /// In a meeting of five, 30 s of each person matched the rest of their speech with 0.79 to 0.94
@@ -53,7 +54,7 @@ pub fn load() -> Vec<Voice> {
 
 fn read(path: &Path) -> Result<Voice> {
     let text = std::fs::read_to_string(path)?;
-    let (name, numbers) = text.split_once('\n').context("Stimmdatei ohne Werte")?;
+    let (name, numbers) = text.split_once('\n').context(tr!("Stimmdatei ohne Werte", "Voice file without values"))?;
     let embedding = numbers.trim().split(',').map(|x| x.parse()).collect::<Result<_, _>>()?;
     Ok(Voice { name: name.to_string(), embedding })
 }
@@ -94,13 +95,19 @@ pub fn learn(name: &str, recording: &Path) -> Result<Voice> {
     let speech = pieces.len() as f32 * PIECE_SECONDS;
     if speech < MIN_SPEECH_SECONDS {
         bail!(
-            "Zu wenig Sprache erkannt ({speech:.0} s); bitte mindestens {MIN_SPEECH_SECONDS:.0} s sprechen"
+            "{}",
+            tr!(
+                "Zu wenig Sprache erkannt ({:.0} s); bitte mindestens {:.0} s sprechen",
+                "Too little speech ({:.0} s); please speak for at least {:.0} s",
+                speech,
+                MIN_SPEECH_SECONDS
+            )
         );
     }
     diarize::ensure_models(|_| {})?;
     let embeddings = speakers::embed_segments(&audio, &pieces, &diarize::embedding_model(), |_| {})?;
     let centroid = speakers::centroids(&pieces, &embeddings, 1).remove(0);
-    Ok(Voice { name: name.to_string(), embedding: centroid.context("Keine Stimme erkannt")? })
+    Ok(Voice { name: name.to_string(), embedding: centroid.context(tr!("Keine Stimme erkannt", "No voice found"))? })
 }
 
 fn rms(samples: &[f32]) -> f32 {

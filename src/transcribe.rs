@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::download::{data_dir, download};
+use crate::tr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Model {
@@ -50,7 +51,7 @@ pub fn models() -> Vec<Model> {
     for (file, bytes) in own {
         let stem = file.trim_start_matches("ggml-").trim_end_matches(".bin");
         // A few names for the whole run of the app.
-        let name: &'static str = Box::leak(format!("{stem} (eigenes Modell)").into_boxed_str());
+        let name: &'static str = Box::leak(tr!("{} (eigenes Modell)", "{} (own model)", stem).into_boxed_str());
         let file: &'static str = Box::leak(file.into_boxed_str());
         models.push(Model { name, file, size_mb: (bytes / 1_000_000) as u32, sha256: None });
     }
@@ -58,6 +59,18 @@ pub fn models() -> Vec<Model> {
 }
 
 impl Model {
+    /// The name shown, in the language in use.
+    pub fn label(&self) -> String {
+        if !crate::lang::english() {
+            return self.name.to_string();
+        }
+        self.name
+            .replace("empfohlen", "recommended")
+            .replace("am genauesten", "most accurate")
+            .replace("genauer", "more accurate")
+            .replace("schnell ohne Grafikkarte", "fast without a graphics card")
+    }
+
     pub fn path(&self) -> PathBuf {
         let models = data_dir().join("models");
         if self.is_parakeet() { crate::parakeet::model_dir(&models) } else { models.join(self.file) }
@@ -145,15 +158,15 @@ pub fn speech_pieces(audio: &[f32], vad_model: &Path) -> Result<Vec<(f32, f32)>>
     ctx_params.set_n_threads(4);
     ctx_params.set_use_gpu(false);
     let mut ctx = whisper_rs::WhisperVadContext::new(
-        vad_model.to_str().context("Pfad ist kein UTF-8")?,
+        vad_model.to_str().context(tr!("Pfad ist kein UTF-8", "Path is not UTF-8"))?,
         ctx_params,
     )
-    .context("VAD-Modell konnte nicht geladen werden")?;
+    .context(tr!("VAD-Modell konnte nicht geladen werden", "Could not load the VAD model"))?;
     let mut params = whisper_rs::WhisperVadParams::new();
     // Pauses within a sentence stay; only longer silence is cut.
     params.set_min_silence_duration(500);
     params.set_speech_pad(200);
-    let segments = ctx.segments_from_samples(params, audio).context("VAD fehlgeschlagen")?;
+    let segments = ctx.segments_from_samples(params, audio).context(tr!("VAD fehlgeschlagen", "VAD failed"))?;
     Ok(segments.map(|s| (s.start / 100.0, s.end / 100.0)).collect())
 }
 
@@ -179,7 +192,7 @@ pub fn load_audio(path: &Path) -> Result<Vec<f32>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .context("ffmpeg konnte nicht gestartet werden (installiert?)")?;
+        .context(tr!("ffmpeg konnte nicht gestartet werden (installiert?)", "Could not start ffmpeg (is it installed?)"))?;
     if !output.status.success() {
         bail!("ffmpeg: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -252,10 +265,10 @@ impl Engine {
             let mut params = WhisperContextParameters::default();
             params.gpu_device(gpu_device());
             let ctx = WhisperContext::new_with_params(
-                path.to_str().context("Modellpfad ist kein UTF-8")?,
+                path.to_str().context(tr!("Modellpfad ist kein UTF-8", "Model path is not UTF-8"))?,
                 params,
             )
-            .context("Modell konnte nicht geladen werden")?;
+            .context(tr!("Modell konnte nicht geladen werden", "Could not load the model"))?;
             *loaded = Some((model, ctx));
         }
         let ctx = &loaded.as_ref().unwrap().1;
@@ -323,9 +336,9 @@ impl Engine {
 
         let result = state.full(params, input);
         if cancel.load(Ordering::Relaxed) {
-            bail!("Abgebrochen");
+            bail!("{}", tr!("Abgebrochen", "Cancelled"));
         }
-        result.context("Transkription fehlgeschlagen")?;
+        result.context(tr!("Transkription fehlgeschlagen", "Transcription failed"))?;
         let eot = ctx.token_eot();
         Ok(state
             .as_iter()

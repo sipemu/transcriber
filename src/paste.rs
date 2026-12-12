@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use crate::tr;
 
 const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
@@ -45,7 +46,7 @@ pub fn ctrl_v() -> Result<()> {
     let mut device = OpenOptions::new()
         .write(true)
         .open("/dev/uinput")
-        .context("Kein Zugriff auf /dev/uinput; der Text liegt in der Zwischenablage")?;
+        .context(tr!("Kein Zugriff auf /dev/uinput; der Text liegt in der Zwischenablage", "No access to /dev/uinput; the text is on the clipboard"))?;
     let fd = device.as_raw_fd();
     let mut name = [0u8; 80];
     name[..15].copy_from_slice(b"transcriber-kbd");
@@ -58,7 +59,7 @@ pub fn ctrl_v() -> Result<()> {
             || libc::ioctl(fd, UI_DEV_SETUP, &setup as *const Setup) < 0
             || libc::ioctl(fd, UI_DEV_CREATE) < 0
         {
-            bail!("Virtuelle Tastatur konnte nicht angelegt werden");
+            bail!("{}", tr!("Virtuelle Tastatur konnte nicht angelegt werden", "Could not create the virtual keyboard"));
         }
     }
     // The compositor needs a moment to take the new keyboard in.
@@ -100,7 +101,7 @@ pub fn rewrite(command: &str, text: &str) -> String {
         child.stdin.take().context("stdin")?.write_all(text.as_bytes())?;
         let output = child.wait_with_output()?;
         if !output.status.success() {
-            bail!("{command} endete mit {}", output.status);
+            bail!("{}", tr!("{} endete mit {}", "{} ended with {}", command, output.status));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     };

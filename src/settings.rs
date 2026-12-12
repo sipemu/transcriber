@@ -11,6 +11,8 @@ pub struct Settings {
     /// File name of the Whisper model.
     pub model: String,
     pub language: String,
+    /// Language of the interface, exports and minutes: "system", "de" or "en".
+    pub interface: String,
     pub speakers: Speakers,
     /// The terms of a single list, before lists were kept; read once into `vocabularies`.
     #[serde(skip_serializing)]
@@ -43,6 +45,7 @@ impl Default for Settings {
         Settings {
             model: String::new(),
             language: "de".into(),
+            interface: "system".into(),
             speakers: Speakers::Auto,
             vocabulary: String::new(),
             vocabularies: Vec::new(),
@@ -72,7 +75,7 @@ impl Settings {
     fn normalized(mut self) -> Settings {
         if self.vocabularies.is_empty() {
             let terms = std::mem::take(&mut self.vocabulary);
-            self.vocabularies.push(Vocabulary { name: "Allgemein".into(), terms });
+            self.vocabularies.push(Vocabulary { name: crate::tr!("Allgemein", "General").into(), terms });
         }
         self.vocabulary_list = self.vocabulary_list.min(self.vocabularies.len() - 1);
         self

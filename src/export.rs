@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::doc::Doc;
+use crate::tr;
 use crate::transcribe::clock;
 
 /// Where the PDF looks for a font family with regular, bold, italic and bold italic files.
@@ -45,7 +46,7 @@ fn blocks(minutes: &str) -> Vec<Block> {
 fn minutes(doc: &Doc) -> Option<Vec<Block>> {
     let mut blocks = blocks(doc.summary.as_deref().filter(|s| !s.trim().is_empty())?);
     if !matches!(blocks.first(), Some(Block::Heading(..))) {
-        blocks.insert(0, Block::Heading(1, "Zusammenfassung".into()));
+        blocks.insert(0, Block::Heading(1, tr!("Zusammenfassung", "Summary").into()));
     }
     Some(blocks)
 }
@@ -59,7 +60,7 @@ fn paragraphs(doc: &Doc) -> Vec<(String, Option<String>, String)> {
 }
 
 pub fn docx(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
-    std::fs::write(path, docx_bytes(doc, marked)?).context("Word-Datei konnte nicht geschrieben werden")
+    std::fs::write(path, docx_bytes(doc, marked)?).context(tr!("Word-Datei konnte nicht geschrieben werden", "Could not write the Word file"))
 }
 
 /// The Word file. Title, headings and the list use Word's own styles, so that Google Docs and
@@ -115,9 +116,9 @@ pub fn docx_bytes(doc: &Doc, marked: bool) -> Result<Vec<u8>> {
             });
         }
     }
-    file = file.add_paragraph(heading(1, "Transkript"));
+    file = file.add_paragraph(heading(1, tr!("Transkript", "Transcript")));
     if marked {
-        let note = Run::new().add_text("Gelb hinterlegt: nicht sicher erkannte Wörter.").italic().color("777777");
+        let note = Run::new().add_text(tr!("Gelb hinterlegt: nicht sicher erkannte Wörter.", "Highlighted in yellow: words not recognized with certainty.")).italic().color("777777");
         file = file.add_paragraph(Paragraph::new().add_run(note));
     }
     for (p, (time, speaker, text)) in doc.paragraphs().iter().zip(paragraphs(doc)) {
@@ -143,7 +144,7 @@ pub fn docx_bytes(doc: &Doc, marked: bool) -> Result<Vec<u8>> {
         file = file.add_paragraph(head).add_paragraph(body);
     }
     let mut out = std::io::Cursor::new(Vec::new());
-    file.build().pack(&mut out).context("Word-Datei konnte nicht erstellt werden")?;
+    file.build().pack(&mut out).context(tr!("Word-Datei konnte nicht erstellt werden", "Could not create the Word file"))?;
     Ok(out.into_inner())
 }
 
@@ -153,7 +154,10 @@ pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
         .iter()
         .find_map(|(dir, name)| fonts::from_files(dir, name, None).ok())
     else {
-        bail!("Keine Schrift für das PDF gefunden (Noto Sans oder DejaVu Sans)");
+        bail!(
+            "{}",
+            tr!("Keine Schrift für das PDF gefunden (Noto Sans oder DejaVu Sans)", "No font found for the PDF (Noto Sans or DejaVu Sans)")
+        );
     };
     let mut pdf = genpdf::Document::new(family);
     pdf.set_title(doc.title());
@@ -189,10 +193,10 @@ pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
         }
     }
     pdf.push(elements::Break::new(1.0));
-    pdf.push(section("Transkript"));
+    pdf.push(section(tr!("Transkript", "Transcript")));
     let orange = style::Style::new().with_color(style::Color::Rgb(180, 83, 9));
     if marked {
-        pdf.push(elements::Paragraph::new("Orange und kursiv: nicht sicher erkannte Wörter.").styled(grey.italic().with_font_size(9)));
+        pdf.push(elements::Paragraph::new(tr!("Orange und kursiv: nicht sicher erkannte Wörter.", "Orange and italic: words not recognized with certainty.")).styled(grey.italic().with_font_size(9)));
     }
     for (p, (time, speaker, text)) in doc.paragraphs().iter().zip(paragraphs(doc)) {
         pdf.push(elements::Break::new(0.4));
@@ -217,7 +221,7 @@ pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
             pdf.push(elements::Paragraph::new(text));
         }
     }
-    pdf.render_to_file(path).context("PDF konnte nicht geschrieben werden")?;
+    pdf.render_to_file(path).context(tr!("PDF konnte nicht geschrieben werden", "Could not write the PDF"))?;
     Ok(())
 }
 

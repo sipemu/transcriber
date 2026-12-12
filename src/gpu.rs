@@ -12,6 +12,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::download::{data_dir, download};
+use crate::tr;
 
 const SHERPA_GPU: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.9/sherpa-onnx-v1.12.9-linux-x64-gpu.tar.bz2";
@@ -69,11 +70,11 @@ pub fn install(mut progress: impl FnMut(f32)) -> Result<()> {
             .arg("-d")
             .arg(gpu_dir())
             .status()
-            .context("unzip konnte nicht gestartet werden")?
+            .context(tr!("unzip konnte nicht gestartet werden", "Could not start unzip"))?
             .success();
         let _ = std::fs::remove_file(&wheel);
         if !ok {
-            bail!("{name} konnte nicht entpackt werden");
+            bail!("{}", tr!("{} konnte nicht entpackt werden", "Could not unpack {}", name));
         }
     }
     if !gpu_dir().join(SHERPA_DIR).is_dir() {
@@ -83,7 +84,7 @@ pub fn install(mut progress: impl FnMut(f32)) -> Result<()> {
         let ok = Command::new("tar").arg("xjf").arg(&archive).arg("-C").arg(gpu_dir()).status()?.success();
         let _ = std::fs::remove_file(&archive);
         if !ok {
-            bail!("sherpa-onnx (GPU) konnte nicht entpackt werden");
+            bail!("{}", tr!("sherpa-onnx (GPU) konnte nicht entpackt werden", "Could not unpack sherpa-onnx (GPU)"));
         }
     }
     progress(1.0);

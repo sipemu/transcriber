@@ -1,7 +1,8 @@
 # Transcriber
 
 A desktop app that records from the microphone or opens an audio file, transcribes it with
-Whisper and tells the speakers apart. Everything runs locally. The interface is German.
+Whisper and tells the speakers apart. Everything runs locally. The interface is German or English (settings → "Sprache / Language",
+the desktop's language by default); exports and minutes follow it.
 
 Built with [cpui](https://github.com/DEEIX-AI/cpui) (UI), [whisper.cpp](https://github.com/ggerganov/whisper.cpp)
 via `whisper-rs` (speech recognition, on the GPU through Vulkan) and
@@ -172,3 +173,7 @@ LD_LIBRARY_PATH=target/release TRANSCRIBER_SAMPLE=meeting.wav \
   makes, so the app cuts the silence itself.
 - Beam search did not finish on the Vulkan backend, so decoding is greedy.
 - Speaker diarization runs on the CPU and takes about 10 minutes per hour of audio.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

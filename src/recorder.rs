@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat};
+use crate::tr;
 
 type Writer = Arc<Mutex<Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>>>;
 
@@ -106,8 +107,8 @@ impl Recording {
 
 fn record(path: &PathBuf, shared: &Arc<Shared>, wait: impl FnOnce()) -> Result<()> {
     let host = cpal::default_host();
-    let device = host.default_input_device().context("Kein Mikrofon gefunden")?;
-    let config = device.default_input_config().context("Mikrofon liefert kein Format")?;
+    let device = host.default_input_device().context(tr!("Kein Mikrofon gefunden", "No microphone found"))?;
+    let config = device.default_input_config().context(tr!("Mikrofon liefert kein Format", "The microphone gives no format"))?;
     let channels = config.channels() as usize;
     shared.rate.store(config.sample_rate(), Ordering::Relaxed);
     let spec = hound::WavSpec {
@@ -150,13 +151,13 @@ fn record(path: &PathBuf, shared: &Arc<Shared>, wait: impl FnOnce()) -> Result<(
                 None,
             )?
         }
-        other => return Err(anyhow!("Nicht unterstütztes Sampleformat {other}")),
+        other => return Err(anyhow!("{}", tr!("Nicht unterstütztes Sampleformat {}", "Unsupported sample format {}", other))),
     };
     stream.play()?;
     wait();
     drop(stream);
     shared.level.store(0, Ordering::Relaxed);
-    let writer = writer.lock().unwrap().take().context("Aufnahme bereits beendet")?;
+    let writer = writer.lock().unwrap().take().context(tr!("Aufnahme bereits beendet", "Recording already ended"))?;
     writer.finalize()?;
     Ok(())
 }

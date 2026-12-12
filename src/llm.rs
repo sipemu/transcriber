@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::download::{data_dir, download};
+use crate::tr;
 
 const LLAMA_BUILD: &str = "b13171";
 const MODEL_FILE: &str = "qwen2.5-7b-instruct-q4_k_m.gguf";
@@ -46,11 +47,11 @@ impl Backend {
         match self.provider {
             Provider::Local => {
                 let port = ensure_local(&mut status)?;
-                status("Sprachmodell schreibt…".into());
+                status(tr!("Sprachmodell schreibt…", "Language model is writing…").into());
                 ask_local(port, system, user)
             }
             Provider::Claude => {
-                status("Claude schreibt…".into());
+                status(tr!("Claude schreibt…", "Claude is writing…").into());
                 ask_claude(&self.api_key, system, user)
             }
         }
@@ -77,7 +78,7 @@ fn free_port() -> Result<u16> {
 /// Downloads llama.cpp and the model on first use and starts the server unless it runs.
 fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
     if !server_path().is_file() {
-        status("llama.cpp wird geladen…".into());
+        status(tr!("llama.cpp wird geladen…", "Downloading llama.cpp…").into());
         let archive = llm_dir().join("llama.tar.gz");
         let url = format!(
             "https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}/llama-{LLAMA_BUILD}-bin-ubuntu-vulkan-x64.tar.gz"
@@ -87,13 +88,13 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
         let ok = Command::new("tar").arg("xzf").arg(&archive).arg("-C").arg(llm_dir()).status()?.success();
         let _ = std::fs::remove_file(&archive);
         if !ok || !server_path().is_file() {
-            bail!("llama.cpp konnte nicht entpackt werden");
+            bail!("{}", tr!("llama.cpp konnte nicht entpackt werden", "Could not unpack llama.cpp"));
         }
     }
     let model = llm_dir().join(MODEL_FILE);
     if !model.is_file() {
         let sha = "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423";
-        download(MODEL_URL, &model, Some(sha), |f| status(format!("Sprachmodell wird geladen ({:.0} %)…", f * 100.0)))?;
+        download(MODEL_URL, &model, Some(sha), |f| status(tr!("Sprachmodell wird geladen ({:.0} %)…", "Downloading language model ({:.0}%)…", f * 100.0)))?;
     }
     let mut server = SERVER.lock().unwrap();
     if let Some((child, port)) = server.as_mut() {
@@ -102,7 +103,7 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
         }
     }
     let port = free_port()?;
-    status("Sprachmodell startet…".into());
+    status(tr!("Sprachmodell startet…", "Starting language model…").into());
     let dir = server_path().parent().unwrap().to_path_buf();
     let mut command = Command::new(server_path());
     command
@@ -123,17 +124,17 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
             Ok(())
         });
     }
-    *server = Some((command.spawn().context("llama-server konnte nicht gestartet werden")?, port));
+    *server = Some((command.spawn().context(tr!("llama-server konnte nicht gestartet werden", "Could not start llama-server"))?, port));
     for _ in 0..240 {
         if healthy(port) {
             return Ok(port);
         }
         if let Some(code) = server.as_mut().and_then(|(c, _)| c.try_wait().ok().flatten()) {
-            bail!("llama-server hat sich beendet ({code})");
+            bail!("{}", tr!("llama-server hat sich beendet ({})", "llama-server exited ({})", code));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    bail!("llama-server antwortet nicht")
+    bail!("{}", tr!("llama-server antwortet nicht", "llama-server does not answer"))
 }
 
 /// Whether llama-server answers on `port` and has its model loaded.
@@ -157,12 +158,12 @@ fn ask_local(port: u16, system: &str, user: &str) -> Result<String> {
     });
     let response: Value = ureq::post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .send_json(body)
-        .map_err(|e| anyhow!("Lokales Sprachmodell: {}", http_error(e)))?
+        .map_err(|e| anyhow!("{}: {}", tr!("Lokales Sprachmodell", "Local language model"), http_error(e)))?
         .into_json()?;
     response["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.trim().to_string())
-        .context("Lokales Sprachmodell: leere Antwort")
+        .context(tr!("Lokales Sprachmodell: leere Antwort", "Local language model: empty answer"))
 }
 
 fn ask_claude(key: &str, system: &str, user: &str) -> Result<String> {
@@ -171,7 +172,13 @@ fn ask_claude(key: &str, system: &str, user: &str) -> Result<String> {
         key => key.to_string(),
     };
     if key.is_empty() {
-        bail!("Kein API-Key für Claude: in den Einstellungen eintragen oder ANTHROPIC_API_KEY setzen");
+        bail!(
+            "{}",
+            tr!(
+                "Kein API-Key für Claude: in den Einstellungen eintragen oder ANTHROPIC_API_KEY setzen",
+                "No API key for Claude: enter one in the settings or set ANTHROPIC_API_KEY"
+            )
+        );
     }
     let body = json!({
         "model": CLAUDE_MODEL,
@@ -206,8 +213,8 @@ fn ask_claude(key: &str, system: &str, user: &str) -> Result<String> {
 /// The text of a Messages API response, or why there is none.
 fn claude_text(response: &Value) -> Result<String> {
     match response["stop_reason"].as_str() {
-        Some("refusal") => bail!("Claude hat die Anfrage abgelehnt"),
-        Some("max_tokens") => bail!("Claude: Antwort zu lang, abgebrochen"),
+        Some("refusal") => bail!("{}", tr!("Claude hat die Anfrage abgelehnt", "Claude declined the request")),
+        Some("max_tokens") => bail!("{}", tr!("Claude: Antwort zu lang, abgebrochen", "Claude: answer too long, cut off")),
         _ => {}
     }
     let text: Vec<&str> = response["content"]
@@ -218,7 +225,7 @@ fn claude_text(response: &Value) -> Result<String> {
         .filter_map(|b| b["text"].as_str())
         .collect();
     if text.is_empty() {
-        bail!("Claude: leere Antwort");
+        bail!("{}", tr!("Claude: leere Antwort", "Claude: empty answer"));
     }
     Ok(text.join("").trim().to_string())
 }
@@ -233,7 +240,7 @@ fn http_error(error: ureq::Error) -> String {
                 .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
                 .unwrap_or_default();
             match code {
-                401 => "API-Key ungültig".into(),
+                401 => tr!("API-Key ungültig", "Invalid API key").into(),
                 _ => format!("HTTP {code} {message}"),
             }
         }
@@ -253,7 +260,10 @@ pub fn transcript_text(doc: &crate::doc::Doc) -> String {
         .join("\n")
 }
 
-pub const SUMMARY_PROMPT: &str = "Du erstellst aus dem Transkript einer Besprechung ein \
+/// Instructions for minutes of a meeting, in the language in use.
+pub fn summary_prompt() -> &'static str {
+    tr!(
+        "Du erstellst aus dem Transkript einer Besprechung ein \
 Protokoll auf Deutsch, in genau diesen Abschnitten:\n\
 ## Zusammenfassung\n3 bis 6 Sätze zu Anlass, Themen und Ergebnis.\n\
 ## Themen\nJe besprochenes Thema eine Überschrift „### <Thema>“, darunter mit „- “ die \
@@ -266,14 +276,47 @@ noch ausstehen, und was erst geprüft werden muss, möglichst mit wem.\n\
 Setze hinter jeden Punkt die Stelle im Transkript als [mm:ss], immer in eckigen Klammern. \
 Eine Frist ist ein Datum oder Termin, der im Gespräch genannt wird, nie eine Zeitmarke. Halte dich an das Gesagte und \
 erfinde nichts; fehlt etwas für einen Abschnitt, schreibe „- Keine“. Antworte nur mit dem \
-Protokoll.";
+Protokoll.",
+        "You write minutes of a meeting from its transcript, in English, in exactly these \
+sections:\n\
+## Summary\n3 to 6 sentences on the occasion, the topics and the outcome.\n\
+## Topics\nFor each topic discussed a heading \"### <Topic>\", below it with \"- \" the \
+positions (who holds which view, with names) and last \"- Outcome: …\".\n\
+## Decisions\nA list with \"- \"; what was decided.\n\
+## Who does what\nA list with \"- <Name>: <Task> (by <deadline>)\", the deadline only if \
+it was mentioned; ordered by person.\n\
+## Open questions\nA list with \"- \": questions without an answer, decisions still \
+pending, and what has to be checked first, if possible with whom.\n\
+After each point put its place in the transcript as [mm:ss], always in square brackets. \
+A deadline is a date or appointment mentioned in the conversation, never a timestamp. Stick to what was said and \
+invent nothing; if a section has nothing, write \"- None\". Answer only with the \
+minutes."
+    )
+}
 
-/// Instructions for translating numbered lines into `language`.
+/// Instructions for translating numbered lines into `language`, named in English ("English",
+/// "German", "French", "Spanish", "Italian", "Polish").
 pub fn translation_prompt(language: &str) -> String {
+    let german = match language {
+        "English" => "Englische",
+        "German" => "Deutsche",
+        "French" => "Französische",
+        "Spanish" => "Spanische",
+        "Italian" => "Italienische",
+        "Polish" => "Polnische",
+        other => other,
+    };
+    if !crate::lang::english() {
+        return format!(
+            "Übersetze die nummerierten Zeilen ins {german}. Antworte mit genau einer Zeile je \
+             Eingabezeile in der Form „<Nummer>: <Übersetzung>“, mit denselben Nummern und ohne \
+             weiteren Text. Übersetze sinngemäß und natürlich; Namen bleiben unverändert."
+        );
+    }
     format!(
-        "Übersetze die nummerierten Zeilen ins {language}. Antworte mit genau einer Zeile je \
-         Eingabezeile in der Form „<Nummer>: <Übersetzung>“, mit denselben Nummern und ohne \
-         weiteren Text. Übersetze sinngemäß und natürlich; Namen bleiben unverändert."
+        "Translate the numbered lines into {language}. Answer with exactly one line per input \
+         line in the form \"<number>: <translation>\", with the same numbers and no other \
+         text. Translate the meaning naturally; names stay unchanged."
     )
 }
 
@@ -316,7 +359,7 @@ mod tests {
         let text = std::fs::read_to_string(std::env::var("TRANSCRIBER_TEXT").unwrap()).unwrap();
         let lines: Vec<String> = text.lines().take(12).enumerate().map(|(i, l)| format!("{}: {}", i + 1, l.split_once("] ").map_or(l, |x| x.1))).collect();
         let backend = Backend { provider: Provider::Local, api_key: String::new() };
-        let answer = backend.ask(&translation_prompt("Englische"), &lines.join("\n"), |_| {}).unwrap();
+        let answer = backend.ask(&translation_prompt("English"), &lines.join("\n"), |_| {}).unwrap();
         let parsed = parse_numbered(&answer);
         for (n, t) in &parsed {
             println!("{n}: {t}");
@@ -331,16 +374,24 @@ mod tests {
         let text = std::fs::read_to_string(std::env::var("TRANSCRIBER_TEXT").unwrap()).unwrap();
         let backend = Backend { provider: Provider::Local, api_key: String::new() };
         let started = std::time::Instant::now();
-        let summary = backend.ask(SUMMARY_PROMPT, &text, |s| println!("{s}")).unwrap();
+        let summary = backend.ask(summary_prompt(), &text, |s| println!("{s}")).unwrap();
         println!("{summary}\n-- {:?}", started.elapsed());
     }
 }
 
-/// Instructions for suggesting what a misheard word may have been.
-pub const ALTERNATIVES_PROMPT: &str = "Im Satz aus einem Gesprächstranskript wurde das Wort in \
+/// Instructions for suggesting what a misheard word may have been, in the language in use.
+pub fn alternatives_prompt() -> &'static str {
+    tr!(
+        "Im Satz aus einem Gesprächstranskript wurde das Wort in \
 »…« vermutlich falsch erkannt. Nenne bis zu vier Wörter oder Namen, die ähnlich klingen und in \
 den Satz passen, das wahrscheinlichste zuerst; berücksichtige die genannten Fachbegriffe. \
-Antworte nur mit den Wörtern, eines je Zeile, ohne Nummern oder Erklärungen.";
+Antworte nur mit den Wörtern, eines je Zeile, ohne Nummern oder Erklärungen.",
+        "In the sentence from a conversation transcript, the word in »…« was probably misheard. \
+Name up to four words or names that sound similar and fit the sentence, the most likely first; \
+take the given terms into account. Answer only with the words, one per line, without numbers or \
+explanations."
+    )
+}
 
 /// The terms of a vocabulary list that are spelled much like `word`, closest first.
 pub fn similar_terms(word: &str, terms: &str) -> Vec<String> {
@@ -395,7 +446,7 @@ mod alternatives_tests {
     fn suggests_alternatives_locally() {
         let backend = Backend { provider: Provider::Local, api_key: String::new() };
         let question = "Satz: Er ist seit 14 auf der ökologischen Liste.\nFraglich: »ökologischen«\nFachbegriffe: Ehrenamtsliste, DLV-Silber";
-        let answer = backend.ask(ALTERNATIVES_PROMPT, question, |_| {}).unwrap();
+        let answer = backend.ask(alternatives_prompt(), question, |_| {}).unwrap();
         println!("{answer}");
         assert!(!answer.trim().is_empty());
     }

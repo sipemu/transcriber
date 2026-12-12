@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::doc::Doc;
+use crate::tr;
 
 /// What goes into a meeting's folder, made on the UI thread and written by a worker, since a
 /// cloud folder can be slow.
@@ -24,9 +25,9 @@ pub fn bundle(doc: &Doc, marked: bool) -> Result<Bundle> {
         earlier: doc.stored.clone(),
         name: folder_name(doc),
         files: vec![
-            ("Protokoll.docx", crate::export::docx_bytes(doc, marked)?),
-            ("Transkript.md", doc.export_marked("md", marked).into_bytes()),
-            ("Transkript.json", serde_json::to_vec_pretty(doc)?),
+            (tr!("Protokoll.docx", "Minutes.docx"), crate::export::docx_bytes(doc, marked)?),
+            (tr!("Transkript.md", "Transcript.md"), doc.export_marked("md", marked).into_bytes()),
+            (tr!("Transkript.json", "Transcript.json"), serde_json::to_vec_pretty(doc)?),
         ],
         audio,
     })
@@ -49,21 +50,25 @@ fn folder_name(doc: &Doc) -> String {
 /// Writes the bundle into `root` and returns the meeting's folder. A folder from an earlier time
 /// is updated in place if it is still there; the recording is copied only when it differs.
 pub fn store(bundle: Bundle, root: &Path) -> Result<PathBuf> {
-    anyhow::ensure!(root.is_dir(), "Der Cloud-Ordner {} ist nicht da", root.display());
+    anyhow::ensure!(
+        root.is_dir(),
+        "{}",
+        tr!("Der Cloud-Ordner {} ist nicht da", "The cloud folder {} is not there", root.display())
+    );
     let folder = bundle
         .earlier
         .filter(|f| f.parent() == Some(root) && f.is_dir())
         .unwrap_or_else(|| root.join(&bundle.name));
-    std::fs::create_dir_all(&folder).with_context(|| format!("{} anlegen", folder.display()))?;
+    std::fs::create_dir_all(&folder).with_context(|| tr!("{} anlegen", "Creating {}", folder.display()))?;
     for (name, bytes) in bundle.files {
-        std::fs::write(folder.join(name), bytes).with_context(|| format!("{name} schreiben"))?;
+        std::fs::write(folder.join(name), bytes).with_context(|| tr!("{} schreiben", "Writing {}", name))?;
     }
     if let Some(audio) = bundle.audio {
         let extension = audio.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let target = folder.join("Aufnahme").with_extension(extension);
+        let target = folder.join(tr!("Aufnahme", "Recording")).with_extension(extension);
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
         if size(&target) != size(&audio) {
-            std::fs::copy(&audio, &target).context("Aufnahme kopieren")?;
+            std::fs::copy(&audio, &target).context(tr!("Aufnahme kopieren", "Copying the recording"))?;
         }
     }
     Ok(folder)

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use sherpa_rs::transducer::{TransducerConfig, TransducerRecognizer};
 
 use crate::transcribe::{Segment, speech_pieces, vad_model};
+use crate::tr;
 
 pub const FILE: &str = "parakeet-tdt-0.6b-v3";
 const DIR: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
@@ -27,7 +28,7 @@ pub fn unpack(archive: &Path, models: &Path) -> Result<()> {
     let ok = std::process::Command::new("tar").arg("xjf").arg(archive).arg("-C").arg(models).status()?.success();
     let _ = std::fs::remove_file(archive);
     if !ok || !model_dir(models).join("tokens.txt").is_file() {
-        bail!("Parakeet konnte nicht entpackt werden");
+        bail!("{}", tr!("Parakeet konnte nicht entpackt werden", "Could not unpack Parakeet"));
     }
     Ok(())
 }
@@ -39,7 +40,7 @@ pub fn transcribe(
     mut progress: impl FnMut(i32),
     mut on_segment: impl FnMut(Segment),
 ) -> Result<Vec<Segment>> {
-    let file = |name: &str| dir.join(name).to_str().map(str::to_string).context("Pfad ist kein UTF-8");
+    let file = |name: &str| dir.join(name).to_str().map(str::to_string).context(tr!("Pfad ist kein UTF-8", "Path is not UTF-8"));
     let config = TransducerConfig {
         encoder: file("encoder.int8.onnx")?,
         decoder: file("decoder.int8.onnx")?,
@@ -58,7 +59,7 @@ pub fn transcribe(
     let mut segments = Vec::new();
     for (i, (start, end)) in pieces.iter().copied().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            bail!("Abgebrochen");
+            bail!("{}", tr!("Abgebrochen", "Cancelled"));
         }
         let (from, to) = ((start * 16_000.0) as usize, ((end * 16_000.0) as usize).min(audio.len()));
         let text = recognizer.transcribe(16_000, &audio[from..to]).trim().to_string();

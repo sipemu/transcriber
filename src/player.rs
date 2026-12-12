@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
+use crate::tr;
 
 const RATE: f64 = 16_000.0;
 
@@ -86,13 +87,13 @@ fn play(
     finished: &Arc<AtomicBool>,
     position: &Arc<AtomicU64>,
 ) -> Result<()> {
-    let device = cpal::default_host().default_output_device().context("Kein Ausgabegerät")?;
-    let config = device.default_output_config().context("Ausgabegerät liefert kein Format")?;
+    let device = cpal::default_host().default_output_device().context(tr!("Kein Ausgabegerät", "No output device"))?;
+    let config = device.default_output_config().context(tr!("Ausgabegerät liefert kein Format", "The output device gives no format"))?;
     let stream = match config.sample_format() {
         SampleFormat::F32 => build::<f32>(&device, config.into(), audio, finished, position)?,
         SampleFormat::I16 => build::<i16>(&device, config.into(), audio, finished, position)?,
         SampleFormat::I32 => build::<i32>(&device, config.into(), audio, finished, position)?,
-        other => return Err(anyhow!("Nicht unterstütztes Sampleformat {other}")),
+        other => return Err(anyhow!("{}", tr!("Nicht unterstütztes Sampleformat {}", "Unsupported sample format {}", other))),
     };
     stream.play()?;
     while !stop.load(Ordering::Relaxed) && !finished.load(Ordering::Relaxed) {

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::speakers;
+use crate::tr;
 use crate::transcribe::{Segment, clock};
 use crate::voices::Voice;
 
@@ -86,13 +87,17 @@ pub struct Details {
     pub notes: String,
 }
 
-/// How a start is written in the details.
-pub const START_FORMAT: &str = "%d.%m.%Y %H:%M";
+/// How a start is shown in the language in use: "11.12.2026 14:00" or "2026-12-11 14:00".
+pub fn start_format() -> &'static str {
+    tr!("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M")
+}
 
 impl Details {
-    /// The start entered by the user, if it can be read.
+    /// The start entered by the user, if it can be read, in either language's form.
     pub fn start(&self) -> Option<chrono::NaiveDateTime> {
-        chrono::NaiveDateTime::parse_from_str(self.start.trim(), START_FORMAT).ok()
+        ["%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M"]
+            .into_iter()
+            .find_map(|format| chrono::NaiveDateTime::parse_from_str(self.start.trim(), format).ok())
     }
 }
 
@@ -148,21 +153,22 @@ impl Doc {
         let mut rows = Vec::new();
         if let Some(began) = self.began() {
             let ended = began + chrono::Duration::seconds(self.duration.round() as i64);
-            rows.push(("Datum", began.format("%d.%m.%Y").to_string()));
-            rows.push(("Uhrzeit", format!("{} – {} Uhr", began.format("%H:%M"), ended.format("%H:%M"))));
+            let (from, to) = (began.format("%H:%M"), ended.format("%H:%M"));
+            rows.push((tr!("Datum", "Date"), crate::lang::date(began)));
+            rows.push((tr!("Uhrzeit", "Time"), tr!("{} – {} Uhr", "{} – {}", from, to)));
         }
-        rows.push(("Dauer", clock(self.duration)));
-        rows.push(("Ort", self.details.place.trim().to_string()));
-        rows.push(("Anlass", self.details.occasion.trim().to_string()));
+        rows.push((tr!("Dauer", "Duration"), clock(self.duration)));
+        rows.push((tr!("Ort", "Place"), self.details.place.trim().to_string()));
+        rows.push((tr!("Anlass", "Occasion"), self.details.occasion.trim().to_string()));
         let people: Vec<String> = self
             .statistics()
             .iter()
             .enumerate()
-            .map(|(i, s)| format!("{} ({:.0} %)", self.name(i), s.share * 100.0))
+            .map(|(i, s)| tr!("{} ({:.0} %)", "{} ({:.0}%)", self.name(i), s.share * 100.0))
             .collect();
-        rows.push(("Teilnehmende", people.join(", ")));
-        rows.push(("Schlagwörter", self.details.tags.trim().to_string()));
-        rows.push(("Notizen", self.details.notes.trim().to_string()));
+        rows.push((tr!("Teilnehmende", "Participants"), people.join(", ")));
+        rows.push((tr!("Schlagwörter", "Keywords"), self.details.tags.trim().to_string()));
+        rows.push((tr!("Notizen", "Notes"), self.details.notes.trim().to_string()));
         rows.retain(|(_, v)| !v.is_empty());
         rows
     }
@@ -342,7 +348,7 @@ impl Doc {
     /// Adds a speaker the recognition missed and gives the paragraph's segments to them.
     pub fn new_speaker(&mut self, segments: std::ops::Range<usize>) {
         let speaker = self.names.len();
-        self.names.push(format!("Sprecher {}", speaker + 1));
+        self.names.push(tr!("Sprecher {}", "Speaker {}", speaker + 1));
         if self.recognized.len() < self.names.len() {
             self.recognized.resize(self.names.len(), None);
         }
@@ -439,14 +445,14 @@ impl Doc {
         if let Some(sp) = paragraph.speaker {
             if let Some(&p) = self.probabilities(paragraph).get(sp) {
                 if p < speakers::UNCERTAIN_BELOW {
-                    notes.push(format!("Sprecher unsicher, {:.0} %", p * 100.0));
+                    notes.push(tr!("Sprecher unsicher, {:.0} %", "speaker uncertain, {:.0}%", p * 100.0));
                 }
             }
         }
         let others = self.overlaps(paragraph);
         if !others.is_empty() {
             let names: Vec<&str> = others.iter().map(|&o| self.name(o)).collect();
-            notes.push(format!("überlappend mit {}", names.join(", ")));
+            notes.push(tr!("überlappend mit {}", "overlapping with {}", names.join(", ")));
         }
         (!notes.is_empty()).then(|| notes.join("; "))
     }
@@ -465,9 +471,16 @@ impl Doc {
             for (label, value) in self.header() {
                 let _ = writeln!(out, "{label}: {value}  ");
             }
-            let _ = writeln!(out, "\n_==Markiert==: Wörter, die Whisper nicht sicher erkannt hat._\n");
+            let _ = writeln!(
+                out,
+                "{}",
+                tr!(
+                    "\n_==Markiert==: Wörter, die Whisper nicht sicher erkannt hat._\n",
+                    "\n_==Marked==: words Whisper did not recognize with certainty._\n"
+                )
+            );
         } else {
-            let _ = writeln!(out, "[Wort?] = nicht sicher erkannt\n");
+            let _ = writeln!(out, "{}", tr!("[Wort?] = nicht sicher erkannt\n", "[word?] = not recognized with certainty\n"));
         }
         for p in self.paragraphs() {
             let who = p.speaker.map(|sp| self.name(sp).to_string());
@@ -566,8 +579,10 @@ fn title_of(source: &Path) -> String {
     let name = file_name(source);
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     match chrono::NaiveDateTime::parse_from_str(stem.trim_start_matches("aufnahme-"), "%Y-%m-%d-%H%M%S") {
-        Ok(t) if stem.starts_with("aufnahme-") => t.format("Aufnahme %d.%m.%Y %H:%M").to_string(),
-        _ if name.is_empty() => "Transkript".into(),
+        Ok(t) if stem.starts_with("aufnahme-") => {
+            tr!("Aufnahme {} {}", "Recording {} {}", crate::lang::date(t), t.format("%H:%M"))
+        }
+        _ if name.is_empty() => tr!("Transkript", "Transcript").into(),
         _ => name,
     }
 }
@@ -593,9 +608,9 @@ impl Entry {
     /// "Heute", "Diese Woche" or "Älter", counted back from `today`.
     pub fn group(&self, today: chrono::NaiveDate) -> &'static str {
         match self.created().map(|c| (today - c.date()).num_days()) {
-            Some(0) => "Heute",
-            Some(1..=6) => "Diese Woche",
-            _ => "Älter",
+            Some(0) => tr!("Heute", "Today"),
+            Some(1..=6) => tr!("Diese Woche", "This week"),
+            _ => tr!("Älter", "Older"),
         }
     }
 }
