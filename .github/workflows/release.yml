@@ -53,8 +53,12 @@ jobs:
         with:
           key: ${{ matrix.variant }}
 
+      # sherpa-rs-sys's build script copies the sherpa-onnx libraries into target/release, which
+      # the cache does not keep; cleaning it runs the script again.
       - name: Build
-        run: ./build.sh build ${{ matrix.features }}
+        run: |
+          cargo clean --release -p sherpa-rs-sys
+          ./build.sh build ${{ matrix.features }}
 
       - name: Package
         id: package
