@@ -96,6 +96,10 @@ jobs:
     defaults:
       run:
         shell: bash
+    # A short build folder: whisper.cpp's Vulkan shader build makes paths that pass Windows'
+    # 260 characters under the usual one.
+    env:
+      CARGO_TARGET_DIR: C:/t
     steps:
       - uses: actions/checkout@v4
 
@@ -111,15 +115,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> C:/t"
 
       - name: Build
         run: |
           cargo clean --release -p sherpa-rs-sys
           ./build.sh build
-          ls target/release
+          ls /c/t/release
 
       - name: Test
-        run: PATH="$PWD/target/release:$PATH" ./build.sh test
+        run: PATH="/c/t/release:$PATH" ./build.sh test
 
       # ffmpeg decodes audio and compresses recordings; Windows has none, so it comes along, in
       # an LGPL build.
@@ -135,7 +141,7 @@ jobs:
           version="${{ github.event.release.tag_name || github.sha }}"
           name="transcriber-${version}-windows-x86_64"
           mkdir -p "dist/$name"
-          cp target/release/transcriber.exe target/release/*.dll README.md LICENSE "dist/$name/"
+          cp /c/t/release/transcriber.exe /c/t/release/*.dll README.md LICENSE "dist/$name/"
           cp ffmpeg/*/bin/ffmpeg.exe "dist/$name/"
           cp ffmpeg/*/LICENSE.txt "dist/$name/ffmpeg-LICENSE.txt"
           (cd dist && 7z a "$name.zip" "$name" > /dev/null && sha256sum "$name.zip" > "$name.zip.sha256")
