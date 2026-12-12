@@ -24,7 +24,7 @@
   folder of your choice, which your own sync program can carry to Google Drive, Nextcloud, ….
 - **German or English** interface; the transcript itself can be in any language Whisper knows.
 
-Transcriber runs on Linux.
+Transcriber runs on Linux and Windows.
 
 ## Contents
 
@@ -39,7 +39,7 @@ Transcriber runs on Linux.
 
 ## Install
 
-### Download
+### Linux
 
 1. Install `ffmpeg` (Arch: `sudo pacman -S ffmpeg`, Ubuntu: `sudo apt install ffmpeg`).
 2. Download the latest build from [Releases](https://github.com/sipemu/transcriber/releases/latest):
@@ -59,7 +59,26 @@ Transcriber runs on Linux.
 The builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later, any current
 Arch).
 
-### Build from source
+### Windows
+
+> [!NOTE]
+> The Windows build is new and has so far only been built and tested automatically, not used on
+> a real Windows PC. Please [report](https://github.com/sipemu/transcriber/issues) what does not
+> work.
+
+1. Download `transcriber-…-windows-x86_64.zip` from
+   [Releases](https://github.com/sipemu/transcriber/releases/latest) and unpack it, for example to
+   `C:\Users\<you>\Programs\Transcriber`.
+2. Start `transcriber.exe`. The program is not signed, so Windows may warn the first time
+   ("Windows protected your PC" → More info → Run anyway).
+
+ffmpeg comes along in the zip. The graphics card is used through Vulkan, which current
+NVIDIA, AMD and Intel drivers include. Data lives in `%LOCALAPPDATA%\transcriber`. Speaker
+recognition on an NVIDIA card (CUDA) is Linux-only for now. For a keyboard shortcut, make a
+desktop shortcut to `transcriber.exe` with the argument `--toggle-recording` and set its
+"Shortcut key" in the shortcut's properties.
+
+### Build from source (Linux)
 
 1. Install the tools it is built with. On Arch Linux and Manjaro:
 
@@ -81,7 +100,7 @@ Arch).
    This builds the app (a few minutes the first time) and adds **Transcriber** to the start menu.
    `./install.sh --remove` takes it out again; your transcripts stay.
 
-### First start
+### First start (all systems)
 
 The first time, Transcriber offers to download the speech recognition model (about 550 MB) and
 fetches the speaker models (about 35 MB). After that it works without internet; models can also
@@ -214,7 +233,7 @@ computer, with no account and no telemetry. Transcriber goes online for two thin
 - **Claude**, only if you choose it in the settings: then the transcript text goes to Anthropic
   for minutes and translations. The audio never does.
 
-Everything is kept in `~/.local/share/transcriber/`:
+Everything is kept in `~/.local/share/transcriber/` (Windows: `%LOCALAPPDATA%\transcriber`):
 
 | Folder | Contents |
 |---|---|
@@ -262,8 +281,9 @@ LD_LIBRARY_PATH=target/release TRANSCRIBER_LANG=en TRANSCRIBER_SNAPSHOT=shot.ppm
 ### Releases
 
 Publishing a release on GitHub (Releases → Draft a new release, with a tag like `v0.2.0`) starts
-the workflow `.github/workflows/release.yml`. It builds the Vulkan and the CPU build on Ubuntu
-22.04 and attaches both archives, with their SHA256 sums, to the release after about 15 minutes.
+the workflow `.github/workflows/release.yml`. It builds the Linux Vulkan and CPU builds on Ubuntu
+22.04 and the Windows build (with Vulkan and a bundled LGPL ffmpeg) on Windows, runs the tests
+there, and attaches the archives, with their SHA256 sums, to the release.
 Actions → Release → Run workflow builds them without a release, as artifacts to try.
 
 Interface texts are written in place in both languages, `tr!("Speichern", "Save")`
