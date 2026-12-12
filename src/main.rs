@@ -2938,12 +2938,23 @@ mod finished_tests {
             lang::set(&language);
         }
         let mut app = Transcriber { open_at_start: None, ..Transcriber::default() };
-        let lines = [
+        let german = [
             (0, 0.97, "Guten Morgen, wir fangen mit dem Budget an. Das letzte Quartal lag über dem Plan."),
             (1, 0.93, "Ja, dazu habe ich eine Frage zu den Zahlen aus Frankreich."),
             (2, 0.58, "Die kommen erst nächste Woche, die Buchhaltung ist noch nicht fertig."),
             (0, 0.95, "Gut, dann nehmen wir das in die nächste Runde mit."),
         ];
+        // With `TRANSCRIBER_LANG=en`, an English meeting, as for the README's screenshot.
+        let english = [
+            (0, 0.97, "Good morning, let's start with the budget. Last quarter came in above the plan."),
+            (1, 0.93, "Yes, I have a question about the figures from France."),
+            (2, 0.58, "They arrive next week, accounting hasn't closed the month yet."),
+            (0, 0.95, "Fine, then we take it to the next meeting."),
+        ];
+        let lines = if lang::english() { english } else { german };
+        if lang::english() {
+            app.language = "en";
+        }
         let segments = lines
             .iter()
             .enumerate()
@@ -2965,7 +2976,7 @@ mod finished_tests {
                             end: i as f32 * 21.0 + k as f32 * 0.5 + 0.4,
                             text: w.into(),
                             // "Buchhaltung" and "Plan." were hard to make out.
-                            probability: if w.starts_with("Buchhaltung") || w == "Plan." { 0.2 } else { 0.9 },
+                            probability: if w.starts_with("Buchhaltung") || w == "accounting" || w == "Plan." || w == "plan." { 0.2 } else { 0.9 },
                         })
                         .collect(),
                     ..Segment::default()
@@ -2976,19 +2987,26 @@ mod finished_tests {
             source: PathBuf::from("aufnahme-2026-12-10-203034.ogg"),
             duration: 3240.0,
             segments,
-            names: vec!["Anna".into(), "Sprecher 2".into(), "Sprecher 3".into()],
+            names: if lang::english() {
+                vec!["Anna".into(), "Ben".into(), "Speaker 3".into()]
+            } else {
+                vec!["Anna".into(), "Sprecher 2".into(), "Sprecher 3".into()]
+            },
             embeddings: Vec::new(),
             recognized: vec![Some(("Anna".into(), 0.71)), None, None],
             finished: true,
             ..Doc::default()
         });
-        app.search = "frankreich".into();
+        app.search = std::env::var("TRANSCRIBER_SEARCH").unwrap_or_else(|_| "frankreich".into());
         app.appearance_applied = true;
         let doc = app.doc.as_mut().unwrap();
         if let Ok(file) = std::env::var("TRANSCRIBER_SUMMARY_FILE") {
             doc.summary = std::fs::read_to_string(file).ok();
         } else if std::env::var("TRANSCRIBER_SUMMARY").is_ok() {
             doc.summary = Some("## Zusammenfassung\nDas Budget lag über dem Plan, die Zahlen aus Frankreich fehlen noch [00:21].\n## Beschlüsse\n- Thema in die nächste Runde [01:03]\n## Aufgaben\n- Buchhaltung: Zahlen Frankreich liefern – nächste Woche [00:42]".into());
+        }
+        if lang::english() {
+            doc.details.title = "Budget review Q4".into();
         }
         doc.duration = 90.0;
         doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
