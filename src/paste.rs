@@ -1,7 +1,7 @@
 //! Pastes into whatever window has the keyboard by pressing Ctrl+V. On Linux on a virtual
 //! keyboard (uinput), which works on Wayland and X11 alike and needs no extra program; the
 //! desktop session usually grants the logged-in user access to /dev/uinput. On Windows with
-//! `SendInput`.
+//! `SendInput`, on macOS with Cmd+V through System Events.
 
 use std::io::Write;
 
@@ -13,7 +13,27 @@ pub use linux::ctrl_v;
 #[cfg(windows)]
 pub use windows::ctrl_v;
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Presses Cmd+V through System Events, which macOS allows once the app has the
+/// Accessibility permission.
+#[cfg(target_os = "macos")]
+pub fn ctrl_v() -> Result<()> {
+    let pressed = crate::platform::command("osascript")
+        .args(["-e", "tell application \"System Events\" to keystroke \"v\" using command down"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !pressed {
+        bail!(
+            "{}",
+            tr!(
+                "Einfügen braucht die Freigabe unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen; der Text liegt in der Zwischenablage",
+                "Pasting needs the permission under System Settings → Privacy & Security → Accessibility; the text is on the clipboard"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 pub fn ctrl_v() -> Result<()> {
     bail!("{}", tr!("Einfügen geht hier nicht; der Text liegt in der Zwischenablage", "Pasting does not work here; the text is on the clipboard"))
 }

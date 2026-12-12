@@ -66,10 +66,12 @@ fn server_path() -> PathBuf {
     llm_dir().join(format!("llama-{LLAMA_BUILD}")).join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" })
 }
 
-/// llama.cpp's Vulkan build for this system, with its SHA256 from the release. The Windows
+/// llama.cpp's build for this system (Vulkan, on macOS Metal), with its SHA256 from the release. The Windows
 /// archive holds its files without a folder, so it is unpacked into one.
 const LLAMA_ARCHIVE: (&str, &str) = if cfg!(windows) {
     ("win-vulkan-x64.zip", "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd")
+} else if cfg!(target_os = "macos") {
+    ("macos-arm64.tar.gz", "2aabc6be47f7287c30c734c6af2118a765b8e1db17bde84af3a34c134561d84b")
 } else {
     ("ubuntu-vulkan-x64.tar.gz", "40233e459624654c2d05cc4e43df51c3072be4ac255e3d83e69380fe1a2708b0")
 };
@@ -109,6 +111,19 @@ fn end_with_app(child: &Child) {
         );
         AssignProcessToJobObject(job, child.as_raw_handle() as _);
     }
+}
+
+/// Ends `child` when the app ends, even if it crashes. macOS has no signal for a parent's
+/// end, so a small shell waits for the app to be gone and then ends the server.
+#[cfg(target_os = "macos")]
+fn end_with_app(child: &Child) {
+    let script = "while kill -0 \"$0\" 2>/dev/null; do sleep 2; done; kill \"$1\" 2>/dev/null";
+    let _ = crate::platform::command("sh")
+        .args(["-c", script, &std::process::id().to_string(), &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 /// Downloads llama.cpp and the model on first use and starts the server unless it runs.
@@ -161,7 +176,7 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
         });
     }
     let child = command.spawn().context(tr!("llama-server konnte nicht gestartet werden", "Could not start llama-server"))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     end_with_app(&child);
     *server = Some((child, port));
     for _ in 0..240 {

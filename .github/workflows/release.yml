@@ -1,4 +1,4 @@
-# Builds the Linux and Windows downloads. Publishing a release on GitHub builds them and
+# Builds the Linux, Windows and macOS downloads. Publishing a release on GitHub builds them and
 # attaches them to it; a manual run (Actions → Release → Run workflow) builds them as artifacts
 # only, to try.
 name: Release
@@ -145,6 +145,64 @@ jobs:
           cp ffmpeg/*/bin/ffmpeg.exe "dist/$name/"
           cp ffmpeg/*/LICENSE.txt "dist/$name/ffmpeg-LICENSE.txt"
           (cd dist && 7z a "$name.zip" "$name" > /dev/null && sha256sum "$name.zip" > "$name.zip.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            "dist/${{ steps.package.outputs.name }}.zip" \
+            "dist/${{ steps.package.outputs.name }}.zip.sha256" --clobber
+
+      - name: Keep as artifact
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}.zip
+
+  macos:
+    name: macOS
+    # Apple Silicon; Whisper and llama.cpp use its graphics through Metal.
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Without the default Vulkan feature: on macOS whisper-rs gets Metal (Cargo.toml).
+      - name: Build
+        run: |
+          cargo clean --release -p sherpa-rs-sys
+          ./build.sh build --no-default-features
+          ls target/release
+
+      - name: Test
+        run: DYLD_LIBRARY_PATH="$PWD/target/release" ./build.sh test --no-default-features
+
+      # Transcriber.app with the program and sherpa-onnx's libraries in Contents/MacOS, an icon,
+      # and the microphone permission text. Signed ad hoc only: there is no Apple developer ID.
+      - name: Package
+        id: package
+        run: |
+          version="${{ github.event.release.tag_name || github.sha }}"
+          name="transcriber-${version}-macos-arm64"
+          app="dist/$name/Transcriber.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/transcriber target/release/*.dylib "$app/Contents/MacOS/"
+          sed "s/@VERSION@/${version#v}/" assets/macos/Info.plist > "$app/Contents/Info.plist"
+          mkdir transcriber.iconset
+          for size in 16 32 128 256; do
+            sips -z $size $size assets/transcriber-256.png --out "transcriber.iconset/icon_${size}x${size}.png" > /dev/null
+          done
+          iconutil -c icns transcriber.iconset -o "$app/Contents/Resources/transcriber.icns"
+          codesign --force --deep --sign - "$app"
+          cp README.md LICENSE "dist/$name/"
+          (cd dist && ditto -c -k --keepParent "$name" "$name.zip" && shasum -a 256 "$name.zip" > "$name.zip.sha256")
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Attach to the release

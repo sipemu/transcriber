@@ -1,5 +1,5 @@
-//! What differs between Linux and Windows: starting helper programs, opening folders, running
-//! the user's commands, and where ffmpeg is.
+//! What differs between Linux, Windows and macOS: starting helper programs, opening folders,
+//! running the user's commands, and where ffmpeg is.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -45,12 +45,15 @@ pub fn open(path: &Path) {
 }
 
 /// ffmpeg: the one shipped beside the program if there is one, as in the Windows download,
-/// else the one on the path.
+/// else Homebrew's on macOS, whose folder an app started from the Finder does not have on
+/// its path, else the one on the path.
 pub fn ffmpeg() -> PathBuf {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(name)))
-        .filter(|p| p.is_file())
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(name)));
+    let homebrew = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].map(PathBuf::from);
+    beside
+        .into_iter()
+        .chain(homebrew.into_iter().filter(|_| cfg!(target_os = "macos")))
+        .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from(name))
 }

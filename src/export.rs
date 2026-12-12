@@ -11,7 +11,7 @@ use crate::tr;
 use crate::transcribe::clock;
 
 /// Font families the PDF can use, the first one found: regular, bold, italic and bold italic.
-const FONTS: [[&str; 4]; 4] = [
+const FONTS: [[&str; 4]; 5] = [
     [
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
@@ -29,6 +29,12 @@ const FONTS: [[&str; 4]; 4] = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+    ],
+    [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
     ],
     [
         "C:\\Windows\\Fonts\\segoeui.ttf",
@@ -186,7 +192,7 @@ pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
     let Some(family) = font_family() else {
         bail!(
             "{}",
-            tr!("Keine Schrift für das PDF gefunden (Noto Sans, DejaVu Sans oder Segoe UI)", "No font found for the PDF (Noto Sans, DejaVu Sans or Segoe UI)")
+            tr!("Keine Schrift für das PDF gefunden (Noto Sans, DejaVu Sans, Arial oder Segoe UI)", "No font found for the PDF (Noto Sans, DejaVu Sans, Arial or Segoe UI)")
         );
     };
     let mut pdf = genpdf::Document::new(family);
