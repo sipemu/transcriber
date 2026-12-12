@@ -14,7 +14,8 @@
 > Recording, speech recognition, speaker recognition and even the minutes (with the default
 > local language model) happen offline. Your audio never leaves your machine.
 > The only exception is optional and off by default: if you choose **Claude** as the language
-> model for minutes and translations, the transcript *text* is sent to Anthropic.
+> model for minutes and translations, the transcript *text* is sent to Anthropic. (If you add
+> your calendar's address, the app reads your calendar from there; it sends nothing to it.)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark.png">
@@ -23,12 +24,18 @@
 
 - **Transcribe** a recording from the microphone, or any audio or video file you drop in.
   Whisper does the speech recognition, on the graphics card if there is one.
+- **Online meetings:** record the computer's own sound together with the microphone, so the
+  other side of a Teams, Zoom or Meet call is in the transcript too.
+- **Calendar:** the meeting in your calendar gives the recording its title, place and the
+  people invited.
 - **Tell speakers apart** and name them. Voices it has learned are named automatically next time.
 - **Minutes** with summary, topics, decisions, who does what and open questions, written by a
   language model on your own graphics card (or by Claude, if you opt in), each point linked to
   its place in the recording.
 - **Export** to Word, PDF, Markdown, text or subtitles, or **store** the whole meeting in a
   folder of your choice, which your own sync program can carry to Google Drive, Nextcloud, ….
+- **Dictation** into any window, with filler words removed, terms spelled right and, if you
+  like, rewritten by the language model.
 - **German or English** interface; the transcript itself can be in any language Whisper knows.
 
 Transcriber runs on Linux, Windows and macOS (Apple Silicon).
@@ -37,6 +44,7 @@ Transcriber runs on Linux, Windows and macOS (Apple Silicon).
 
 - [Install](#install)
 - [Your first transcript](#your-first-transcript)
+- [Online meetings and your calendar](#online-meetings-and-your-calendar)
 - [Better results](#better-results)
 - [Minutes and exports](#minutes-and-exports)
 - [Storing meetings in the cloud](#storing-meetings-in-the-cloud)
@@ -150,6 +158,26 @@ about 30 times faster on an RTX 4060.
 5. Click the pencil next to the title to give the meeting a name, place, occasion and start time.
 
 Every transcript is saved by itself and listed in the **History** on the left.
+
+## Online meetings and your calendar
+
+**The other side of a call.** The speaker button next to **Record** adds the computer's own
+sound to the microphone: what comes out of your speakers or headphones, that is the other
+people in a Teams, Zoom or Meet call. Both are recorded side by side and mixed when you stop.
+It comes from the monitor of the default output on Linux (PulseAudio or PipeWire, through
+ffmpeg), from WASAPI loopback on Windows, and from a Core Audio tap on macOS 14.6 and later,
+which asks once for permission. If it cannot be recorded, the microphone still is and a notice
+says why. The live text while recording hears only the microphone; the transcript afterwards
+has both.
+
+**Details from your calendar.** Put your calendar's iCal address in **Settings → Calendar**:
+in Google Calendar under Settings → your calendar → "Secret address in iCal format"; in Outlook
+a published calendar's ICS link; in Nextcloud the calendar's export link; or the path of an
+`.ics` file. When a recording is transcribed, the event running at its start (or starting
+within half an hour) gives it its title, place and the people invited, where these are still
+empty. Recurring events, moved occurrences and cancellations are taken into account. With
+several events at once, the pencil next to the title → **From the calendar** lets you choose.
+The invited people appear in the minutes' header.
 
 ## Better results
 
@@ -266,14 +294,17 @@ after 10 minutes without use (adjustable in the settings).
 ## Privacy and where your data lives
 
 Recording, speech recognition, speaker recognition, minutes and translations all run on your
-computer, with no account and no telemetry. Transcriber goes online for two things only:
+computer, with no account and no telemetry. Transcriber goes online for these things only:
 
 - **Downloading models and tools** the first time they are needed: Whisper and the local
   language model from Hugging Face, the speaker models and llama.cpp from their GitHub releases,
   and, only if you switch speaker recognition to an NVIDIA card, NVIDIA's CUDA libraries. Every
   download is checked against a fixed checksum. Nothing is sent but the download request.
 - **Claude**, only if you choose it in the settings: then the transcript text goes to Anthropic
-  for minutes and translations. The audio never does.
+  for minutes and translations, and dictated text if you use a dictation template with it. The
+  audio never does.
+- **Your calendar**, only if you enter its address: Transcriber reads the calendar from there to
+  find a recording's meeting, and sends it nothing.
 
 Everything is kept in `~/.local/share/transcriber/` (Windows: `%LOCALAPPDATA%\transcriber`,
 macOS: `~/Library/Application Support/transcriber`):

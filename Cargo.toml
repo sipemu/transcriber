@@ -7,6 +7,7 @@ license = "MIT"
 [dependencies]
 anyhow = "1.0.105"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+chrono-tz = "0.10.4"
 cpal = "0.18.2"
 cpui = "0.2.1"
 cpui-desktop = "0.2.1"
@@ -16,6 +17,7 @@ genpdf = "0.2.0"
 bzip2 = "0.4.4"
 flate2 = "1.1.11"
 hound = "3.5.1"
+rrule = "0.14.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"

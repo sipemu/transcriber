@@ -4,6 +4,7 @@
 // No console window beside the app on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod calendar;
 mod cloud;
 mod diarize;
 mod dictation;
@@ -290,6 +291,9 @@ enum Event {
     Dictated(Result<(String, String)>),
     /// What the clipboard held before a dictation was pasted, to put back.
     RestoreClipboard(String),
+    /// The calendar's events around the transcript with this id; with `true`, to fill in its
+    /// details by themselves, else to offer in the details dialog.
+    Calendar(String, Result<Vec<calendar::Event>>, bool),
     GpuInstall(f32),
     GpuInstalled(Result<()>),
     /// A segment transcribed while recording, for the live transcript with this id.
@@ -441,6 +445,10 @@ struct Transcriber {
     unload_after: Arc<std::sync::atomic::AtomicU32>,
     /// Recordings take the computer's own sound too (the other side of an online meeting).
     system_audio: bool,
+    /// An iCalendar address or .ics file; empty for none.
+    calendar: String,
+    /// Events the details dialog offers to take over, once looked up.
+    calendar_choices: Option<std::result::Result<Vec<calendar::Event>, String>>,
     /// Whether the user was told that the computer's sound is missing from this recording.
     system_warned: bool,
     /// The dictation being spoken.
@@ -472,6 +480,7 @@ impl Default for Transcriber {
         let saved_cloud = saved.cloud_dir.clone();
         let (saved_dictation, saved_unload) = (saved.dictation.clone(), saved.unload_minutes);
         let saved_system_audio = saved.system_audio;
+        let saved_calendar = saved.calendar.clone();
         let engine = Engine::default();
         let unload_after = Arc::new(std::sync::atomic::AtomicU32::new(saved_unload));
         unload_when_idle(engine.clone(), unload_after.clone());
@@ -535,6 +544,8 @@ impl Default for Transcriber {
             unload_minutes: saved_unload,
             unload_after,
             system_audio: saved_system_audio,
+            calendar: saved_calendar,
+            calendar_choices: None,
             system_warned: false,
             dictation: None,
             dictating: false,
@@ -560,6 +571,19 @@ impl Default for Transcriber {
             sender,
             events,
         }
+    }
+}
+
+/// Takes a calendar event's title, place and people into `details` where they are empty.
+fn calendar_into(details: &mut doc::Details, event: &calendar::Event) {
+    if details.title.trim().is_empty() {
+        details.title = event.title.clone();
+    }
+    if details.place.trim().is_empty() {
+        details.place = event.place.clone();
+    }
+    if details.attendees.trim().is_empty() {
+        details.attendees = event.attendees.join(", ");
     }
 }
 
@@ -606,6 +630,7 @@ impl Transcriber {
             dictation: self.dictation_options.clone(),
             unload_minutes: self.unload_minutes,
             system_audio: self.system_audio,
+            calendar: self.calendar.clone(),
         }
     }
 
@@ -846,6 +871,22 @@ impl Transcriber {
                     }
                 }
                 Event::RestoreClipboard(earlier) => ui.copy_text(earlier),
+                Event::Calendar(id, result, true) => {
+                    let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) else { continue };
+                    match result {
+                        Ok(events) => {
+                            if let Some(event) = events.first() {
+                                calendar_into(&mut doc.details, event);
+                                doc.dirty = true;
+                                ui.toast(tr!("Aus dem Kalender: {}", "From the calendar: {}", event.title));
+                            }
+                        }
+                        Err(e) => log::line(format_args!("Kalender: {e:#}")),
+                    }
+                }
+                Event::Calendar(_, result, false) => {
+                    self.calendar_choices = Some(result.map_err(|e| format!("{e:#}")));
+                }
                 Event::GpuInstall(f) => self.gpu_install = Some(f),
                 Event::GpuInstalled(result) => {
                     self.gpu_install = None;
@@ -1012,6 +1053,13 @@ impl Transcriber {
                         clock(seconds as f32)
                     ));
                 }
+                // The meeting in the calendar gives its details, unless they were entered already.
+                let lookup = doc.began().filter(|_| !self.calendar.trim().is_empty() && doc.details.title.trim().is_empty());
+                let id = doc.id.clone();
+                if let Some(began) = lookup {
+                    self.look_up_calendar(ui, id, began, true);
+                }
+                let Some(doc) = &mut self.doc else { return };
                 // A recording keeps its transcript beside it.
                 if doc.source.starts_with(data_dir().join("aufnahmen")) && !doc.segments.is_empty() {
                     let _ = std::fs::write(doc.source.with_extension("txt"), doc.export("txt"));
@@ -1260,6 +1308,11 @@ impl Transcriber {
                             let shown = if self.cloud_dir.is_empty() { tr!("nicht gewählt", "not chosen") } else { self.cloud_dir.as_str() };
                             ui.text(shown).muted().text_sm();
                         });
+                    });
+                ui.field(tr!("Kalender", "Calendar"))
+                    .description(tr!("iCal-Adresse oder .ics-Datei: Der Termin zur Zeit einer Aufnahme gibt ihr Titel, Ort und die Eingeladenen. Google Kalender: Einstellungen → Kalender → „Privatadresse im iCal-Format“. Nur dafür fragt die App diese Adresse ab.", "iCal address or .ics file: the event at the time of a recording gives it a title, place and the people invited. Google Calendar: Settings → your calendar → \"Secret address in iCal format\". The app contacts this address for nothing else."))
+                    .children(|ui| {
+                        ui.text_input(&mut self.calendar).placeholder("https://calendar.google.com/calendar/ical/…/basic.ics").password().w_fill();
                     });
                 ui.switch(&mut self.sounds, tr!("Ton bei Start und Stopp der Aufnahme", "Sound when a recording starts and stops"));
                 ui.switch(&mut self.export_unsure, tr!("Unsicherheiten im Export markieren", "Mark uncertainties in exports"))
@@ -2206,6 +2259,15 @@ impl Transcriber {
         }
     }
 
+    /// Looks up the calendar's events around `at` in the background.
+    fn look_up_calendar(&self, ui: &Ui<'_>, id: String, at: chrono::NaiveDateTime, fill: bool) {
+        let (source, notify) = (self.calendar.clone(), self.notify(ui));
+        std::thread::spawn(move || {
+            let events = calendar::load(&source).map(|text| calendar::around(&text, at));
+            notify.send(Event::Calendar(id, events, fill));
+        });
+    }
+
     /// Name, place, occasion, keywords and notes of the open transcript.
     fn details_dialog(&mut self, ui: &mut Ui<'_>) {
         let Some(details) = &mut self.details else { return };
@@ -2216,10 +2278,50 @@ impl Transcriber {
             .and_then(|d| doc::Doc { details: doc::Details::default(), source: d.source.clone(), ..doc::Doc::default() }.began())
             .map_or(tr!("z. B. 11.12.2026 14:00", "e.g. 2026-12-11 14:00").into(), |t| t.format(doc::start_format()).to_string());
         let unreadable = !details.start.trim().is_empty() && details.start().is_none();
+        // The start to look the meeting up by: the one entered, else the recording's.
+        let at = details.start().or_else(|| self.doc.as_ref().and_then(Doc::began));
+        let has_calendar = !self.calendar.trim().is_empty();
+        let mut look_up = false;
+        let mut take: Option<calendar::Event> = None;
+        let choices = &self.calendar_choices;
         let mut save = false;
         let mut cancel = false;
         ui.dialog("details").title(tr!("Name und Details", "Name and details")).children(|ui| {
             ui.column().w(480).gap(12).children(|ui| {
+                if has_calendar {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        look_up = ui
+                            .button(tr!("Aus dem Kalender", "From the calendar"))
+                            .icon(IconName::Download)
+                            .outline()
+                            .small()
+                            .disabled(at.is_none())
+                            .tooltip(tr!("Titel, Ort und Eingeladene vom Termin zur Zeit der Aufnahme", "Title, place and invited people from the event at the time of the recording"))
+                            .clicked();
+                        if at.is_none() {
+                            ui.text(tr!("Erst den Beginn eintragen", "Enter the start first")).muted().text_sm();
+                        }
+                    });
+                    match choices {
+                        Some(Ok(events)) if events.is_empty() => {
+                            ui.text(tr!("Kein Termin um diese Zeit gefunden.", "No event found at that time.")).muted().text_sm();
+                        }
+                        Some(Ok(events)) => {
+                            for (i, event) in events.iter().enumerate() {
+                                ui.key(i, |ui| {
+                                    let label = format!("{} · {}–{}", event.title, event.start.format("%H:%M"), event.end.format("%H:%M"));
+                                    if ui.button(label).outline().small().clicked() {
+                                        take = Some(event.clone());
+                                    }
+                                });
+                            }
+                        }
+                        Some(Err(e)) => {
+                            ui.text(tr!("Kalender: {}", "Calendar: {}", e)).muted().text_sm();
+                        }
+                        None => {}
+                    }
+                }
                 ui.field("Name").children(|ui| {
                     ui.text_input(&mut details.title).placeholder(&fallback).w_fill().autofocus();
                 });
@@ -2236,6 +2338,9 @@ impl Transcriber {
                         ui.text_input(&mut details.occasion).placeholder(tr!("z. B. Abteilungssitzung", "e.g. department meeting")).w_fill();
                     });
                 });
+                ui.field(tr!("Eingeladen", "Invited")).description(tr!("Durch Kommas getrennt", "Separated by commas")).children(|ui| {
+                    ui.text_input(&mut details.attendees).placeholder(tr!("z. B. Anna Schmidt, Ben Müller", "e.g. Anna Smith, Ben Miller")).w_fill();
+                });
                 ui.field(tr!("Schlagwörter", "Keywords")).description(tr!("Durch Kommas getrennt", "Separated by commas")).children(|ui| {
                     ui.text_input(&mut details.tags).placeholder(tr!("z. B. KSK-Cup, Ehrungen", "e.g. budget, hiring")).w_fill();
                 });
@@ -2251,6 +2356,20 @@ impl Transcriber {
                 });
             });
         });
+        if let Some(event) = take {
+            // Taken from the calendar, the event replaces what was there.
+            details.title = event.title.clone();
+            details.place = event.place.clone();
+            details.attendees = event.attendees.join(", ");
+            self.calendar_choices = None;
+        }
+        if look_up && let (Some(at), Some(id)) = (at, self.doc.as_ref().map(|d| d.id.clone())) {
+            self.calendar_choices = None;
+            self.look_up_calendar(ui, id, at, false);
+        }
+        if save || cancel || ui.dialog_dismissed("details") {
+            self.calendar_choices = None;
+        }
         if save {
             if let (Some(doc), Some(details)) = (self.doc.as_mut(), self.details.take()) {
                 doc.details = details;
@@ -3226,6 +3345,11 @@ mod finished_tests {
         doc.peaks = (0..doc::PEAKS).map(|i| ((i as f32 * 0.05).sin().abs() * 0.8 + 0.1) * if (i / 300) % 3 == 2 { 0.2 } else { 1.0 }).collect();
         if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("details") {
             app.details = Some(doc::Details { place: "Vereinsheim".into(), occasion: "Abteilungssitzung".into(), ..Default::default() });
+        }
+        // With a calendar in the settings, the details dialog shows its events around the start.
+        if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("details") && !app.calendar.is_empty() {
+            let at = app.doc.as_ref().and_then(Doc::began).unwrap();
+            app.calendar_choices = Some(calendar::load(&app.calendar).map(|t| calendar::around(&t, at)).map_err(|e| e.to_string()));
         }
         if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("dictations") {
             app.dictation_history = Some(dictation::history());

@@ -84,6 +84,8 @@ pub struct Details {
     pub occasion: String,
     /// Keywords, separated by commas.
     pub tags: String,
+    /// The people invited, as the calendar names them, separated by commas.
+    pub attendees: String,
     pub notes: String,
 }
 
@@ -167,6 +169,7 @@ impl Doc {
             .map(|(i, s)| tr!("{} ({:.0} %)", "{} ({:.0}%)", self.name(i), s.share * 100.0))
             .collect();
         rows.push((tr!("Teilnehmende", "Participants"), people.join(", ")));
+        rows.push((tr!("Eingeladen", "Invited"), self.details.attendees.trim().to_string()));
         rows.push((tr!("Schlagwörter", "Keywords"), self.details.tags.trim().to_string()));
         rows.push((tr!("Notizen", "Notes"), self.details.notes.trim().to_string()));
         rows.retain(|(_, v)| !v.is_empty());

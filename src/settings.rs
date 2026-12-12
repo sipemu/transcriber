@@ -44,6 +44,8 @@ pub struct Settings {
     pub unload_minutes: u32,
     /// Record the computer's own sound beside the microphone, for online meetings.
     pub system_audio: bool,
+    /// An iCalendar address or .ics file whose events give a meeting's title, place and people.
+    pub calendar: String,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             dictation: crate::dictation::Options::default(),
             unload_minutes: 10,
             system_audio: false,
+            calendar: String::new(),
         }
     }
 }
