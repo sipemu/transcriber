@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="256" viewBox="0 0 1200 256" role="img" aria-labelledby="title description">
+  <title id="title">Transcriber · offline meeting transcripts and minutes</title>
+  <desc id="description">The Transcriber icon and wordmark on deep navy. A speech waveform fades in from the left, coloured blue, amber and green by speaker, and turns into lines of transcript with a dot for each speaker on the right.</desc>
+  <defs>
+    <linearGradient id="fade-in" gradientUnits="userSpaceOnUse" x1="430" y1="0" x2="600" y2="0">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#fff" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <mask id="wave-fade" maskUnits="userSpaceOnUse" x="0" y="0" width="1200" height="256">
+      <rect width="1200" height="256" fill="url(#fade-in)"/>
+    </mask>
+    <radialGradient id="glow" cx="0.72" cy="0.55" r="0.6">
+      <stop offset="0" stop-color="#4F46E5" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#4F46E5" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="256" fill="#0F1226"/>
+  <rect width="1200" height="256" fill="url(#glow)"/>
+  <!-- Speech by speaker, fading in beside the wordmark. -->
+  <g mask="url(#wave-fade)">
+    <rect x="430.0" y="148.5" width="4" height="3.0" rx="2" fill="#60A5FA"/>
+    <rect x="437.0" y="146.3" width="4" height="7.3" rx="2" fill="#60A5FA"/>
+    <rect x="444.0" y="135.1" width="4" height="29.9" rx="2" fill="#60A5FA"/>
+    <rect x="451.0" y="127.9" width="4" height="44.3" rx="2" fill="#60A5FA"/>
+    <rect x="458.0" y="131.1" width="4" height="37.8" rx="2" fill="#60A5FA"/>
+    <rect x="465.0" y="111.5" width="4" height="76.9" rx="2" fill="#60A5FA"/>
+    <rect x="472.0" y="116.1" width="4" height="67.9" rx="2" fill="#60A5FA"/>
+    <rect x="479.0" y="132.4" width="4" height="35.2" rx="2" fill="#60A5FA"/>
+    <rect x="486.0" y="111.3" width="4" height="77.3" rx="2" fill="#60A5FA"/>
+    <rect x="493.0" y="120.4" width="4" height="59.2" rx="2" fill="#60A5FA"/>
+    <rect x="500.0" y="123.1" width="4" height="53.8" rx="2" fill="#60A5FA"/>
+    <rect x="507.0" y="130.9" width="4" height="38.1" rx="2" fill="#60A5FA"/>
+    <rect x="514.0" y="129.3" width="4" height="41.4" rx="2" fill="#60A5FA"/>
+    <rect x="521.0" y="133.8" width="4" height="32.3" rx="2" fill="#60A5FA"/>
+    <rect x="528.0" y="147.0" width="4" height="6.1" rx="2" fill="#60A5FA"/>
+    <rect x="535.0" y="148.5" width="4" height="3.0" rx="2" fill="#FBBF24"/>
+    <rect x="542.0" y="147.6" width="4" height="4.9" rx="2" fill="#FBBF24"/>
+    <rect x="549.0" y="137.3" width="4" height="25.5" rx="2" fill="#FBBF24"/>
+    <rect x="556.0" y="120.6" width="4" height="58.8" rx="2" fill="#FBBF24"/>
+    <rect x="563.0" y="113.7" width="4" height="72.5" rx="2" fill="#FBBF24"/>
+    <rect x="570.0" y="125.4" width="4" height="49.1" rx="2" fill="#FBBF24"/>
+    <rect x="577.0" y="113.8" width="4" height="72.5" rx="2" fill="#FBBF24"/>
+    <rect x="584.0" y="97.6" width="4" height="104.9" rx="2" fill="#FBBF24"/>
+    <rect x="591.0" y="128.8" width="4" height="42.5" rx="2" fill="#FBBF24"/>
+    <rect x="598.0" y="110.0" width="4" height="80.0" rx="2" fill="#FBBF24"/>
+    <rect x="605.0" y="116.6" width="4" height="66.8" rx="2" fill="#FBBF24"/>
+    <rect x="612.0" y="127.3" width="4" height="45.4" rx="2" fill="#FBBF24"/>
+    <rect x="619.0" y="136.7" width="4" height="26.7" rx="2" fill="#FBBF24"/>
+    <rect x="626.0" y="134.1" width="4" height="31.8" rx="2" fill="#FBBF24"/>
+    <rect x="633.0" y="144.8" width="4" height="10.3" rx="2" fill="#FBBF24"/>
+    <rect x="640.0" y="148.5" width="4" height="3.0" rx="2" fill="#34D399"/>
+    <rect x="647.0" y="146.3" width="4" height="7.4" rx="2" fill="#34D399"/>
+    <rect x="654.0" y="133.9" width="4" height="32.1" rx="2" fill="#34D399"/>
+    <rect x="661.0" y="130.0" width="4" height="40.1" rx="2" fill="#34D399"/>
+    <rect x="668.0" y="119.9" width="4" height="60.2" rx="2" fill="#34D399"/>
+    <rect x="675.0" y="113.1" width="4" height="73.7" rx="2" fill="#34D399"/>
+    <rect x="682.0" y="131.0" width="4" height="38.0" rx="2" fill="#34D399"/>
+    <rect x="689.0" y="123.0" width="4" height="54.0" rx="2" fill="#34D399"/>
+    <rect x="696.0" y="114.8" width="4" height="70.3" rx="2" fill="#34D399"/>
+    <rect x="703.0" y="113.6" width="4" height="72.8" rx="2" fill="#34D399"/>
+    <rect x="710.0" y="125.1" width="4" height="49.8" rx="2" fill="#34D399"/>
+    <rect x="717.0" y="120.9" width="4" height="58.1" rx="2" fill="#34D399"/>
+    <rect x="724.0" y="123.0" width="4" height="54.0" rx="2" fill="#34D399"/>
+    <rect x="731.0" y="138.7" width="4" height="22.6" rx="2" fill="#34D399"/>
+    <rect x="738.0" y="146.6" width="4" height="6.9" rx="2" fill="#34D399"/>
+    <rect x="745.0" y="148.5" width="4" height="3.0" rx="2" fill="#60A5FA"/>
+    <rect x="752.0" y="146.1" width="4" height="7.8" rx="2" fill="#60A5FA"/>
+    <rect x="759.0" y="129.2" width="4" height="41.7" rx="2" fill="#60A5FA"/>
+    <rect x="766.0" y="128.8" width="4" height="42.4" rx="2" fill="#60A5FA"/>
+    <rect x="773.0" y="130.3" width="4" height="39.3" rx="2" fill="#60A5FA"/>
+    <rect x="780.0" y="115.4" width="4" height="69.2" rx="2" fill="#60A5FA"/>
+    <rect x="787.0" y="100.6" width="4" height="98.9" rx="2" fill="#60A5FA"/>
+    <rect x="794.0" y="113.8" width="4" height="72.3" rx="2" fill="#60A5FA"/>
+    <rect x="801.0" y="122.5" width="4" height="55.0" rx="2" fill="#60A5FA"/>
+    <rect x="808.0" y="98.2" width="4" height="103.5" rx="2" fill="#60A5FA"/>
+    <rect x="815.0" y="123.2" width="4" height="53.6" rx="2" fill="#60A5FA"/>
+    <rect x="822.0" y="132.3" width="4" height="35.4" rx="2" fill="#60A5FA"/>
+    <rect x="829.0" y="121.6" width="4" height="56.7" rx="2" fill="#60A5FA"/>
+    <rect x="836.0" y="135.1" width="4" height="29.9" rx="2" fill="#60A5FA"/>
+    <rect x="843.0" y="146.6" width="4" height="6.7" rx="2" fill="#60A5FA"/>
+  </g>
+  <!-- The same speech as transcript lines. -->
+  <path d="M858 150 C 880 150, 878 104, 900 104" fill="none" stroke="#A5B4FC" stroke-opacity="0.35" stroke-width="2" stroke-dasharray="3 5"/>
+  <path d="M858 150 C 880 150, 878 194, 900 194" fill="none" stroke="#A5B4FC" stroke-opacity="0.35" stroke-width="2" stroke-dasharray="3 5"/>
+  <g>
+    <circle cx="908" cy="104" r="5" fill="#60A5FA"/>
+    <rect x="924" y="99" width="44" height="10" rx="5" fill="#60A5FA" fill-opacity="0.9"/>
+    <rect x="976" y="99" width="70" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <rect x="1054" y="99" width="52" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <rect x="1114" y="99" width="38" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <circle cx="908" cy="134" r="5" fill="#FBBF24"/>
+    <rect x="924" y="129" width="54" height="10" rx="5" fill="#FBBF24" fill-opacity="0.9"/>
+    <rect x="986" y="129" width="36" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <rect x="1030" y="129" width="80" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <circle cx="908" cy="164" r="5" fill="#34D399"/>
+    <rect x="924" y="159" width="40" height="10" rx="5" fill="#34D399" fill-opacity="0.9"/>
+    <rect x="972" y="159" width="62" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <rect x="1042" y="159" width="46" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <rect x="1096" y="159" width="30" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+    <circle cx="908" cy="194" r="5" fill="#60A5FA"/>
+    <rect x="924" y="189" width="48" height="10" rx="5" fill="#60A5FA" fill-opacity="0.9"/>
+    <rect x="980" y="189" width="58" height="10" rx="5" fill="#E5E7EB" fill-opacity="0.5"/>
+  </g>
+  <g transform="translate(48 58) scale(0.36)">
+    <defs><linearGradient id="icon-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3B82F6"/><stop offset="1" stop-color="#6D28D9"/></linearGradient></defs>
+    <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#icon-bg)"/>
+    <rect x="58" y="52" width="48" height="84" rx="24" fill="#fff"/>
+    <path d="M42 114 a40 40 0 0 0 80 0" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+    <line x1="82" y1="154" x2="82" y2="182" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+    <line x1="60" y1="190" x2="104" y2="190" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+    <rect x="138" y="70" width="78" height="16" rx="8" fill="#FBBF24"/>
+    <rect x="138" y="104" width="60" height="16" rx="8" fill="#34D399"/>
+    <rect x="138" y="138" width="78" height="16" rx="8" fill="#F9A8D4"/>
+    <rect x="138" y="172" width="44" height="16" rx="8" fill="#fff" fill-opacity="0.85"/>
+  </g>
+  <text x="152" y="112" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="54" font-weight="700" fill="#FFFFFF" letter-spacing="-1">Transcriber</text>
+  <text x="52" y="178" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="21" font-weight="500" fill="#C7D2FE">Who said what, and the minutes.</text>
+  <text x="52" y="208" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="21" font-weight="500" fill="#C7D2FE"><tspan fill="#34D399">●</tspan> Fully offline, on your own computer.</text>
+</svg>

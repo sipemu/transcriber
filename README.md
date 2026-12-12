@@ -1,3 +1,10 @@
+<p>
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/readme/header-mobile.svg">
+    <img src="assets/readme/header.svg" alt="Transcriber: who said what, and the minutes, fully offline" width="1200">
+  </picture>
+</p>
+
 # Transcriber
 
 **Record a meeting, get a transcript that knows who said what, and minutes ready to send.**
