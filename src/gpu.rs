@@ -28,6 +28,9 @@ const WHEELS: [(&str, &str, &str); 5] = [
     ("https://files.pythonhosted.org/packages/85/2d/3f083fcff1c302119f48e7b30a5f7b23db793f262f900943a9eb456b9e4d/nvidia_cudnn_cu11-8.9.6.50-py3-none-manylinux1_x86_64.whl", "cudnn", "319a8f7ca3d65139f1b69998595c7076ae0e4271a325e5dfde50a3ca31f55584"),
 ];
 
+/// Whether this system can have it: the libraries are Linux builds.
+pub const SUPPORTED: bool = cfg!(target_os = "linux");
+
 /// About the size of all downloads, and of the unpacked libraries, for the settings.
 pub const DOWNLOAD_GB: f32 = 1.5;
 pub const DISK_GB: f32 = 2.7;
@@ -94,9 +97,15 @@ pub fn install(mut progress: impl FnMut(f32)) -> Result<()> {
 /// Starts the program again with the GPU libraries when they are wanted and installed, and
 /// this process does not use them yet. Returns only if it did not.
 pub fn relaunch_if_wanted(wanted: bool) {
-    if !wanted || active() || !installed() {
+    if !SUPPORTED || !wanted || active() || !installed() {
         return;
     }
+    #[cfg(unix)]
+    relaunch();
+}
+
+#[cfg(unix)]
+fn relaunch() {
     let Ok(program) = std::env::current_exe() else { return };
     let mut path: Vec<String> = lib_dirs().iter().map(|d| d.display().to_string()).collect();
     if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {

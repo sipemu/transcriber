@@ -10,9 +10,42 @@ use crate::doc::Doc;
 use crate::tr;
 use crate::transcribe::clock;
 
-/// Where the PDF looks for a font family with regular, bold, italic and bold italic files.
-const FONT_DIRS: [(&str, &str); 2] =
-    [("/usr/share/fonts/noto", "NotoSans"), ("/usr/share/fonts/TTF", "DejaVuSans")];
+/// Font families the PDF can use, the first one found: regular, bold, italic and bold italic.
+const FONTS: [[&str; 4]; 4] = [
+    [
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Italic.ttf",
+        "/usr/share/fonts/noto/NotoSans-BoldItalic.ttf",
+    ],
+    [
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf",
+    ],
+    [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+    ],
+    [
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\segoeuii.ttf",
+        "C:\\Windows\\Fonts\\segoeuiz.ttf",
+    ],
+];
+
+/// The first font family in `FONTS` with all four files.
+fn font_family() -> Option<genpdf::fonts::FontFamily<genpdf::fonts::FontData>> {
+    use genpdf::fonts::{FontData, FontFamily};
+    FONTS.iter().find_map(|[regular, bold, italic, bold_italic]| {
+        let load = |path: &str| FontData::load(path, None).ok();
+        Some(FontFamily { regular: load(regular)?, bold: load(bold)?, italic: load(italic)?, bold_italic: load(bold_italic)? })
+    })
+}
 
 /// A line of the minutes the language model wrote in Markdown.
 #[derive(Debug, PartialEq)]
@@ -149,14 +182,11 @@ pub fn docx_bytes(doc: &Doc, marked: bool) -> Result<Vec<u8>> {
 }
 
 pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
-    use genpdf::{Element as _, elements, fonts, style};
-    let Some(family) = FONT_DIRS
-        .iter()
-        .find_map(|(dir, name)| fonts::from_files(dir, name, None).ok())
-    else {
+    use genpdf::{Element as _, elements, style};
+    let Some(family) = font_family() else {
         bail!(
             "{}",
-            tr!("Keine Schrift für das PDF gefunden (Noto Sans oder DejaVu Sans)", "No font found for the PDF (Noto Sans or DejaVu Sans)")
+            tr!("Keine Schrift für das PDF gefunden (Noto Sans, DejaVu Sans oder Segoe UI)", "No font found for the PDF (Noto Sans, DejaVu Sans or Segoe UI)")
         );
     };
     let mut pdf = genpdf::Document::new(family);

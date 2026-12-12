@@ -5,7 +5,7 @@
 //! bring the ggml library, which clash when linked into one program.
 
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -63,8 +63,16 @@ fn llm_dir() -> PathBuf {
 }
 
 fn server_path() -> PathBuf {
-    llm_dir().join(format!("llama-{LLAMA_BUILD}")).join("llama-server")
+    llm_dir().join(format!("llama-{LLAMA_BUILD}")).join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" })
 }
+
+/// llama.cpp's Vulkan build for this system, with its SHA256 from the release. The Windows
+/// archive holds its files without a folder, so it is unpacked into one.
+const LLAMA_ARCHIVE: (&str, &str) = if cfg!(windows) {
+    ("win-vulkan-x64.zip", "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd")
+} else {
+    ("ubuntu-vulkan-x64.tar.gz", "40233e459624654c2d05cc4e43df51c3072be4ac255e3d83e69380fe1a2708b0")
+};
 
 /// The running server and its port; it ends with the app.
 static SERVER: Mutex<Option<(Child, u16)>> = Mutex::new(None);
@@ -75,19 +83,46 @@ fn free_port() -> Result<u16> {
 }
 
 
+/// Ends `child` when the app ends, even if it crashes: Windows closes the app's handle to a
+/// job object then, which ends every process in it.
+#[cfg(windows)]
+fn end_with_app(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: plain Win32 calls with a zeroed structure of the right size; the job's handle
+    // is kept open on purpose until the process ends.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        AssignProcessToJobObject(job, child.as_raw_handle() as _);
+    }
+}
+
 /// Downloads llama.cpp and the model on first use and starts the server unless it runs.
 fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
     if !server_path().is_file() {
         status(tr!("llama.cpp wird geladen…", "Downloading llama.cpp…").into());
-        let archive = llm_dir().join("llama.tar.gz");
-        let url = format!(
-            "https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}/llama-{LLAMA_BUILD}-bin-ubuntu-vulkan-x64.tar.gz"
-        );
-        let sha = "40233e459624654c2d05cc4e43df51c3072be4ac255e3d83e69380fe1a2708b0";
+        let (kind, sha) = LLAMA_ARCHIVE;
+        let archive = llm_dir().join(format!("llama-{kind}"));
+        let url = format!("https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}/llama-{LLAMA_BUILD}-bin-{kind}");
         download(&url, &archive, Some(sha), |_| {})?;
-        let ok = Command::new("tar").arg("xzf").arg(&archive).arg("-C").arg(llm_dir()).status()?.success();
+        let into = if cfg!(windows) { server_path().parent().unwrap().to_path_buf() } else { llm_dir() };
+        let unpacked = crate::download::unpack(&archive, &into);
         let _ = std::fs::remove_file(&archive);
-        if !ok || !server_path().is_file() {
+        if unpacked.is_err() || !server_path().is_file() {
             bail!("{}", tr!("llama.cpp konnte nicht entpackt werden", "Could not unpack llama.cpp"));
         }
     }
@@ -105,7 +140,7 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
     let port = free_port()?;
     status(tr!("Sprachmodell startet…", "Starting language model…").into());
     let dir = server_path().parent().unwrap().to_path_buf();
-    let mut command = Command::new(server_path());
+    let mut command = crate::platform::command(server_path());
     command
         .args(["-m"])
         .arg(&model)
@@ -117,6 +152,7 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: prctl only asks the kernel to end the server when the app ends.
+    #[cfg(target_os = "linux")]
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
@@ -124,7 +160,10 @@ fn ensure_local(status: &mut impl FnMut(String)) -> Result<u16> {
             Ok(())
         });
     }
-    *server = Some((command.spawn().context(tr!("llama-server konnte nicht gestartet werden", "Could not start llama-server"))?, port));
+    let child = command.spawn().context(tr!("llama-server konnte nicht gestartet werden", "Could not start llama-server"))?;
+    #[cfg(windows)]
+    end_with_app(&child);
+    *server = Some((child, port));
     for _ in 0..240 {
         if healthy(port) {
             return Ok(port);

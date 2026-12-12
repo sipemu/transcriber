@@ -3786,12 +3786,14 @@ name = "transcriber"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bzip2",
  "chrono",
  "cpal",
  "cpui",
  "cpui-desktop",
  "dirs 7.0.0",
  "docx-rs",
+ "flate2",
  "genpdf",
  "hound",
  "libc",
@@ -3799,8 +3801,11 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sherpa-rs",
+ "tar",
  "ureq",
  "whisper-rs",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

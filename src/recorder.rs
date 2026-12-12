@@ -166,7 +166,7 @@ fn record(path: &PathBuf, shared: &Arc<Shared>, wait: impl FnOnce()) -> Result<(
 /// The WAV file stays if ffmpeg is missing or fails.
 fn compress(wav: PathBuf) -> PathBuf {
     let ogg = wav.with_extension("ogg");
-    let converted = std::process::Command::new("ffmpeg")
+    let converted = crate::platform::command(crate::platform::ffmpeg())
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&wav)
         .args(["-c:a", "libopus", "-b:a", "48k"])

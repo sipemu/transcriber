@@ -25,9 +25,9 @@ pub fn model_dir(models: &Path) -> PathBuf {
 
 /// Unpacks the downloaded archive into `models`.
 pub fn unpack(archive: &Path, models: &Path) -> Result<()> {
-    let ok = std::process::Command::new("tar").arg("xjf").arg(archive).arg("-C").arg(models).status()?.success();
+    let unpacked = crate::download::unpack(archive, models);
     let _ = std::fs::remove_file(archive);
-    if !ok || !model_dir(models).join("tokens.txt").is_file() {
+    if unpacked.is_err() || !model_dir(models).join("tokens.txt").is_file() {
         bail!("{}", tr!("Parakeet konnte nicht entpackt werden", "Could not unpack Parakeet"));
     }
     Ok(())

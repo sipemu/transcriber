@@ -13,7 +13,9 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TRANSCRIBER_DATA") {
         return PathBuf::from(dir);
     }
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("transcriber")
+    // The local data folder: ~/.local/share on Linux, %LOCALAPPDATA% on Windows, where the
+    // gigabytes of models stay out of a roaming profile.
+    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("transcriber")
 }
 
 /// The SHA256 of a file as lowercase hex, as Hugging Face, GitHub and PyPI list it.
@@ -80,9 +82,58 @@ pub fn download(url: &str, target: &Path, sha256: Option<&str>, mut progress: im
     Ok(())
 }
 
+/// Unpacks a `.tar.bz2`, `.tar.gz` or `.zip` archive into `into`, by its name. Done here
+/// rather than by `tar`, which on Windows reads no bzip2.
+pub fn unpack(archive: &Path, into: &Path) -> Result<()> {
+    std::fs::create_dir_all(into)?;
+    let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let file = std::fs::File::open(archive)?;
+    let failed = || tr!("{} konnte nicht entpackt werden", "Could not unpack {}", name);
+    if name.ends_with(".zip") {
+        zip::ZipArchive::new(file)?.extract(into).with_context(failed)?;
+    } else if name.ends_with(".tar.bz2") {
+        tar::Archive::new(bzip2::read::BzDecoder::new(file)).unpack(into).with_context(failed)?;
+    } else if name.ends_with(".tar.gz") {
+        tar::Archive::new(flate2::read::GzDecoder::new(file)).unpack(into).with_context(failed)?;
+    } else {
+        bail!("{}", failed());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpacks_tar_bz2_tar_gz_and_zip() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("transcriber-unpack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tar_of = |w: Box<dyn std::io::Write>| {
+            let mut tar = tar::Builder::new(w);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(5);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "model/tokens.txt", &b"hallo"[..]).unwrap();
+            tar.into_inner().unwrap().flush().unwrap();
+        };
+        let bz2 = dir.join("a.tar.bz2");
+        tar_of(Box::new(bzip2::write::BzEncoder::new(std::fs::File::create(&bz2).unwrap(), bzip2::Compression::fast())));
+        let gz = dir.join("b.tar.gz");
+        tar_of(Box::new(flate2::write::GzEncoder::new(std::fs::File::create(&gz).unwrap(), flate2::Compression::fast())));
+        let zip_path = dir.join("c.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        zip.start_file("model/tokens.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"hallo").unwrap();
+        zip.finish().unwrap();
+        for (archive, into) in [(bz2, "x"), (gz, "y"), (zip_path, "z")] {
+            unpack(&archive, &dir.join(into)).unwrap();
+            assert_eq!(std::fs::read(dir.join(into).join("model").join("tokens.txt")).unwrap(), b"hallo");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The checksum of the tiny model, if downloaded, equals the one Hugging Face lists.
     #[test]

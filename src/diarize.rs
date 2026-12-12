@@ -5,7 +5,6 @@
 
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use sherpa_rs::sherpa_rs_sys as sys;
@@ -59,14 +58,8 @@ pub fn ensure_models(mut progress: impl FnMut(f32)) -> Result<()> {
         let archive = models_dir().join("segmentation.tar.bz2");
         let sha = "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488";
         download(SEGMENTATION_URL, &archive, Some(sha), |f| progress(f * 0.2))?;
-        let status = Command::new("tar")
-            .arg("-xjf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(models_dir())
-            .status()
-            .context(tr!("tar konnte nicht gestartet werden", "Could not start tar"))?;
-        if !status.success() || !segmentation_model().is_file() {
+        let unpacked = crate::download::unpack(&archive, &models_dir());
+        if unpacked.is_err() || !segmentation_model().is_file() {
             bail!("{}", tr!("Segmentierungsmodell konnte nicht entpackt werden", "Could not unpack the segmentation model"));
         }
         let _ = std::fs::remove_file(archive);

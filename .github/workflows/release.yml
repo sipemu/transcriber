@@ -1,5 +1,6 @@
-# Builds the Linux downloads. Publishing a release on GitHub builds them and attaches them to it;
-# a manual run (Actions → Release → Run workflow) builds them as artifacts only, to try.
+# Builds the Linux and Windows downloads. Publishing a release on GitHub builds them and
+# attaches them to it; a manual run (Actions → Release → Run workflow) builds them as artifacts
+# only, to try.
 name: Release
 
 on:
@@ -88,3 +89,70 @@ jobs:
         with:
           name: ${{ steps.package.outputs.name }}
           path: dist/${{ steps.package.outputs.name }}.tar.gz
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Vulkan SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe -OutFile vulkan_sdk.exe
+          Start-Process -Wait -FilePath .\vulkan_sdk.exe -ArgumentList '--root','C:\VulkanSDK','--accept-licenses','--default-answer','--confirm-command','install'
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -Append $env:GITHUB_ENV
+          "C:\VulkanSDK\Bin" | Out-File -Append $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -Append $env:GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: |
+          cargo clean --release -p sherpa-rs-sys
+          ./build.sh build
+          ls target/release
+
+      - name: Test
+        run: PATH="$PWD/target/release:$PATH" ./build.sh test
+
+      # ffmpeg decodes audio and compresses recordings; Windows has none, so it comes along, in
+      # an LGPL build.
+      - name: Get ffmpeg
+        run: |
+          curl -sSfL -o ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-8.1.zip
+          7z x -offmpeg ffmpeg.zip > /dev/null
+          ls ffmpeg/*/bin
+
+      - name: Package
+        id: package
+        run: |
+          version="${{ github.event.release.tag_name || github.sha }}"
+          name="transcriber-${version}-windows-x86_64"
+          mkdir -p "dist/$name"
+          cp target/release/transcriber.exe target/release/*.dll README.md LICENSE "dist/$name/"
+          cp ffmpeg/*/bin/ffmpeg.exe "dist/$name/"
+          cp ffmpeg/*/LICENSE.txt "dist/$name/ffmpeg-LICENSE.txt"
+          (cd dist && 7z a "$name.zip" "$name" > /dev/null && sha256sum "$name.zip" > "$name.zip.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            "dist/${{ steps.package.outputs.name }}.zip" \
+            "dist/${{ steps.package.outputs.name }}.zip.sha256" --clobber
+
+      - name: Keep as artifact
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}.zip

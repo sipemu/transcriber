@@ -1,6 +1,9 @@
 //! Desktop app: record from the microphone or open an audio file, transcribe it with Whisper and
 //! tell the speakers apart, all on this computer.
 
+// No console window beside the app on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod cloud;
 mod diarize;
 mod doc;
@@ -14,6 +17,7 @@ mod log;
 mod parakeet;
 mod paste;
 mod pipeline;
+mod platform;
 mod player;
 mod recorder;
 mod settings;
@@ -1140,7 +1144,7 @@ impl Transcriber {
                     .children(|ui| {
                         if ui.button(tr!("Ordner öffnen", "Open folder")).icon(IconName::FolderOpen).outline().small().clicked() {
                             let _ = std::fs::create_dir_all(&folder);
-                            let _ = std::process::Command::new("xdg-open").arg(&folder).spawn();
+                            platform::open(&folder);
                         }
                     });
                 ui.field(tr!("Cloud-Ordner", "Cloud folder"))
@@ -1165,7 +1169,7 @@ impl Transcriber {
                 ui.row().gap(8).items_center().children(|ui| {
                     if ui.button(tr!("Debug-Protokoll öffnen", "Open debug log")).icon(IconName::Text).outline().small().clicked() {
                         log::line("Protokoll geöffnet");
-                        let _ = std::process::Command::new("xdg-open").arg(log::path()).spawn();
+                        platform::open(&log::path());
                     }
                     ui.text(log::path().display()).muted().text_sm();
                 });
@@ -1190,28 +1194,31 @@ impl Transcriber {
                 ui.field(tr!("Sprachmodell für Zusammenfassung und Übersetzung", "Language model for summary and translation")).description(note).children(|ui| {
                     ui.select(&mut self.llm, &providers).w_fill();
                 });
-                let note = if gpu::active() {
-                    tr!("Aktiv: Die Sprecher werden auf der Grafikkarte erkannt (CUDA).", "Active: speakers are recognized on the graphics card (CUDA).").to_string()
-                } else {
-                    tr!(
-                        "Etwa 1,5× schneller. Lädt einmalig rund {} GB NVIDIA-Bibliotheken ({} GB auf der Platte); wirkt nach einem Neustart.",
-                        "About 1.5× faster. Downloads about {} GB of NVIDIA libraries once ({} GB on disk); takes effect after a restart.",
-                        decimal(gpu::DOWNLOAD_GB),
-                        decimal(gpu::DISK_GB)
-                    )
-                };
-                ui.field(tr!("Sprechererkennung", "Speaker recognition")).description(note).children(|ui| {
-                    let switched = ui
-                        .switch(&mut self.gpu_speakers, tr!("Auf der Grafikkarte (NVIDIA)", "On the graphics card (NVIDIA)"))
-                        .disabled(self.gpu_install.is_some())
-                        .changed();
-                    if switched && self.gpu_speakers && !gpu::installed() {
-                        gpu_download = true;
-                    }
-                    if let Some(f) = self.gpu_install {
-                        ui.progress(f as f64).w_fill();
-                    }
-                });
+                // The NVIDIA libraries are Linux builds.
+                if gpu::SUPPORTED {
+                    let note = if gpu::active() {
+                        tr!("Aktiv: Die Sprecher werden auf der Grafikkarte erkannt (CUDA).", "Active: speakers are recognized on the graphics card (CUDA).").to_string()
+                    } else {
+                        tr!(
+                            "Etwa 1,5× schneller. Lädt einmalig rund {} GB NVIDIA-Bibliotheken ({} GB auf der Platte); wirkt nach einem Neustart.",
+                            "About 1.5× faster. Downloads about {} GB of NVIDIA libraries once ({} GB on disk); takes effect after a restart.",
+                            decimal(gpu::DOWNLOAD_GB),
+                            decimal(gpu::DISK_GB)
+                        )
+                    };
+                    ui.field(tr!("Sprechererkennung", "Speaker recognition")).description(note).children(|ui| {
+                        let switched = ui
+                            .switch(&mut self.gpu_speakers, tr!("Auf der Grafikkarte (NVIDIA)", "On the graphics card (NVIDIA)"))
+                            .disabled(self.gpu_install.is_some())
+                            .changed();
+                        if switched && self.gpu_speakers && !gpu::installed() {
+                            gpu_download = true;
+                        }
+                        if let Some(f) = self.gpu_install {
+                            ui.progress(f as f64).w_fill();
+                        }
+                    });
+                }
                 if self.llm == llm::Provider::Claude {
                     ui.field("API-Key")
                         .description(tr!("Leer lassen, um ANTHROPIC_API_KEY zu verwenden. Wird in einstellungen.json gespeichert.", "Leave empty to use ANTHROPIC_API_KEY. Kept in einstellungen.json."))
@@ -3091,6 +3098,7 @@ mod live_tests {
     /// the models, and checks both land in the history; run with `--ignored`.
     #[test]
     #[ignore]
+    #[cfg(unix)]
     fn transcribes_a_queue() {
         let real = download::data_dir();
         let dir = std::env::temp_dir().join("transcriber-queue-test");

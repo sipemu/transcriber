@@ -1,7 +1,7 @@
 //! Whisper models (download and cache) and speech recognition on 16 kHz mono audio.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -185,7 +185,7 @@ pub struct Decode {
 
 /// Decodes any audio or video file to 16 kHz mono f32 with ffmpeg.
 pub fn load_audio(path: &Path) -> Result<Vec<f32>> {
-    let output = Command::new("ffmpeg")
+    let output = crate::platform::command(crate::platform::ffmpeg())
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args(["-f", "f32le", "-ac", "1", "-ar", "16000", "-"])
