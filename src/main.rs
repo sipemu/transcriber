@@ -6,6 +6,7 @@
 
 mod cloud;
 mod diarize;
+mod dictation;
 mod doc;
 mod download;
 mod export;
@@ -285,7 +286,10 @@ enum Event {
     /// Suggestions for the word being corrected: segment, word, suggestions.
     Alternatives(usize, usize, Result<Vec<String>>),
     DictationRecorded(Result<PathBuf>),
-    Dictated(Result<String>),
+    /// The dictation as heard, and as it is to be pasted.
+    Dictated(Result<(String, String)>),
+    /// What the clipboard held before a dictation was pasted, to put back.
+    RestoreClipboard(String),
     GpuInstall(f32),
     GpuInstalled(Result<()>),
     /// A segment transcribed while recording, for the live transcript with this id.
@@ -427,6 +431,14 @@ struct Transcriber {
     store_when_chosen: bool,
     /// Whether the open transcript is being put into the cloud folder.
     storing: bool,
+    /// What happens to dictated text before it is pasted.
+    dictation_options: dictation::Options,
+    /// The dictation history while its dialog is open.
+    dictation_history: Option<Vec<dictation::Entry>>,
+    /// Minutes after which unused models leave memory (0: never), shared with the thread that
+    /// unloads them.
+    unload_minutes: u32,
+    unload_after: Arc<std::sync::atomic::AtomicU32>,
     /// The dictation being spoken.
     dictation: Option<Recording>,
     /// Whether dictated speech is being transcribed.
@@ -454,6 +466,10 @@ impl Default for Transcriber {
         let language = languages().iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
         let interface = lang::CHOICES.iter().find(|(code, _)| *code == saved.interface).map_or("system", |l| l.0);
         let saved_cloud = saved.cloud_dir.clone();
+        let (saved_dictation, saved_unload) = (saved.dictation.clone(), saved.unload_minutes);
+        let engine = Engine::default();
+        let unload_after = Arc::new(std::sync::atomic::AtomicU32::new(saved_unload));
+        unload_when_idle(engine.clone(), unload_after.clone());
         let (saved_llm, saved_key, saved_gpu, saved_sounds, saved_hook, saved_unsure) = (
             saved.llm,
             saved.api_key.clone(),
@@ -509,6 +525,10 @@ impl Default for Transcriber {
             cloud_dir: saved_cloud,
             store_when_chosen: false,
             storing: false,
+            dictation_options: saved_dictation,
+            dictation_history: None,
+            unload_minutes: saved_unload,
+            unload_after,
             dictation: None,
             dictating: false,
             logged_error: None,
@@ -529,11 +549,32 @@ impl Default for Transcriber {
             voice_name: String::new(),
             voice_recording: None,
             learning: false,
-            engine: Engine::default(),
+            engine,
             sender,
             events,
         }
     }
+}
+
+/// Checks every half minute whether Whisper or the local language model has gone unused for
+/// `minutes` and frees its memory if so.
+fn unload_when_idle(engine: Engine, minutes: Arc<std::sync::atomic::AtomicU32>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let minutes = minutes.load(Ordering::Relaxed);
+            if minutes == 0 {
+                continue;
+            }
+            let idle = Duration::from_secs(u64::from(minutes) * 60);
+            if engine.unload_if_idle(idle) {
+                log::line("Whisper-Modell nach Leerlauf entladen");
+            }
+            if llm::stop_if_idle(idle) {
+                log::line("Sprachmodell nach Leerlauf beendet");
+            }
+        }
+    });
 }
 
 impl Transcriber {
@@ -555,6 +596,8 @@ impl Transcriber {
             dictation_hook: self.dictation_hook.clone(),
             export_unsure: self.export_unsure,
             cloud_dir: self.cloud_dir.clone(),
+            dictation: self.dictation_options.clone(),
+            unload_minutes: self.unload_minutes,
         }
     }
 
@@ -579,10 +622,12 @@ impl Transcriber {
         }
     }
 
-    /// Transcribes the dictation, runs the rewrite command, and reports the text.
+    /// Transcribes the dictation and prepares its text: filler words out, terms spelled as in
+    /// the list, the language model's template, then the user's own command.
     fn transcribe_dictation(&mut self, ui: &Ui<'_>, path: PathBuf) {
         self.dictating = true;
         let (engine, model, notify, hook) = (self.engine.clone(), self.model, self.notify(ui), self.dictation_hook.clone());
+        let (options, terms, backend) = (self.dictation_options.clone(), self.terms(), self.backend());
         let decode = Decode {
             language: (self.language != "auto").then_some(self.language),
             vocabulary: self.terms(),
@@ -600,8 +645,33 @@ impl Transcriber {
                     segment: Box::new(|_| {}),
                 };
                 let segments = engine.transcribe(&audio, model, &decode, &cancel, callbacks)?;
-                let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
-                Ok(paste::rewrite(&hook, &text))
+                let heard = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+                let mut text = heard.clone();
+                if options.remove_fillers {
+                    text = dictation::remove_fillers(&text, &options.filler_words);
+                }
+                if options.correct_terms {
+                    text = dictation::correct_terms(&text, &terms);
+                }
+                if let Some(prompt) = dictation::prompt(&options).filter(|_| !text.trim().is_empty()) {
+                    // Without the language model the text goes as it is; a dictation does not
+                    // wait for gigabytes to download, a summary in the app loads the model first.
+                    let answer = if backend.ready() {
+                        backend.ask(&prompt, &text, |_| {})
+                    } else {
+                        Err(anyhow::anyhow!("lokales Sprachmodell noch nicht geladen"))
+                    };
+                    match answer {
+                        Ok(revised) if !revised.trim().is_empty() => text = revised.trim().to_string(),
+                        Ok(_) => {}
+                        Err(e) => log::line(format_args!("Diktat-Vorlage übersprungen: {e:#}")),
+                    }
+                }
+                text = paste::rewrite(&hook, &text);
+                if options.append_space && !text.is_empty() {
+                    text.push(' ');
+                }
+                Ok((heard, text))
             })();
             notify.send(Event::Dictated(result));
         });
@@ -738,23 +808,36 @@ impl Transcriber {
                 Event::Dictated(result) => {
                     self.dictating = false;
                     match result {
-                        Ok(text) if text.trim().is_empty() => {
+                        Ok((_, text)) if text.trim().is_empty() => {
                             ui.toast(tr!("Diktat: nichts verstanden", "Dictation: nothing understood"));
                         }
-                        Ok(text) => {
+                        Ok((heard, text)) => {
                             log::line(format_args!("Diktat: {} Zeichen", text.chars().count()));
+                            if let Err(e) = dictation::remember(&heard, &text) {
+                                log::line(format_args!("Diktatverlauf: {e:#}"));
+                            }
+                            let earlier = self.dictation_options.restore_clipboard.then(|| ui.clipboard_text()).flatten();
                             ui.copy_text(&text);
-                            // Pasted after the clipboard holds the text.
-                            std::thread::spawn(|| {
+                            let (enter, notify) = (self.dictation_options.press_enter, self.notify(ui));
+                            // Pasted after the clipboard holds the text; the earlier content
+                            // comes back once the window in front has read it.
+                            std::thread::spawn(move || {
                                 std::thread::sleep(Duration::from_millis(150));
-                                if let Err(e) = paste::ctrl_v() {
-                                    log::line(format_args!("Einfügen: {e:#}"));
+                                match paste::paste(enter) {
+                                    Ok(()) => {
+                                        if let Some(earlier) = earlier {
+                                            std::thread::sleep(Duration::from_millis(800));
+                                            notify.send(Event::RestoreClipboard(earlier));
+                                        }
+                                    }
+                                    Err(e) => log::line(format_args!("Einfügen: {e:#}")),
                                 }
                             });
                         }
                         Err(e) => self.error = Some(tr!("Diktat: {e:#}", "Dictation: {e:#}", e = e)),
                     }
                 }
+                Event::RestoreClipboard(earlier) => ui.copy_text(earlier),
                 Event::GpuInstall(f) => self.gpu_install = Some(f),
                 Event::GpuInstalled(result) => {
                     self.gpu_install = None;
@@ -1123,6 +1206,7 @@ impl Transcriber {
         }
         let mut appearance_changed = false;
         let mut interface_changed = false;
+        let mut open_history = false;
         let mut gpu_download = false;
         ui.dialog("settings").title(tr!("Einstellungen", "Settings")).children(|ui| {
             ui.column().w(440).gap(16).children(|ui| {
@@ -1162,9 +1246,50 @@ impl Transcriber {
                 ui.switch(&mut self.export_unsure, tr!("Unsicherheiten im Export markieren", "Mark uncertainties in exports"))
                     .tooltip(tr!("Unsichere Wörter, Sprecher und Überlappungen in Text, Markdown, Word und PDF", "Unsure words, speakers and overlaps in text, Markdown, Word and PDF"));
                 ui.field(tr!("Diktieren", "Dictation"))
-                    .description(tr!("Eine Taste für transcriber --toggle-dictation festlegen (KDE: Systemeinstellungen → Kurzbefehle → Befehl hinzufügen). Erster Druck: sprechen; zweiter: Text wird ins aktive Fenster eingefügt. Optional schreibt ein Befehl den Text vorher um, z. B. ein Skript, das Füllwörter entfernt.", "Bind a key to transcriber --toggle-dictation (KDE: System Settings → Shortcuts → Add Command). First press: speak; second: the text is pasted into the active window. Optionally a command rewrites the text first, e.g. a script that removes filler words."))
+                    .description(tr!("Eine Taste für transcriber --toggle-dictation festlegen (KDE: Systemeinstellungen → Kurzbefehle → Befehl hinzufügen). Erster Druck: sprechen; zweiter: Text wird ins aktive Fenster eingefügt, vorher so überarbeitet, wie hier eingestellt. Jedes Diktat bleibt im Verlauf.", "Bind a key to transcriber --toggle-dictation (KDE: System Settings → Shortcuts → Add Command). First press: speak; second: the text is pasted into the active window, revised first as set here. Every dictation stays in the history."))
                     .children(|ui| {
-                        ui.text_input(&mut self.dictation_hook).placeholder(tr!("Nachbearbeitung, z. B. ~/bin/aufraeumen.sh (optional)", "Post-processing, e.g. ~/bin/cleanup.sh (optional)")).w_fill();
+                        let options = &mut self.dictation_options;
+                        ui.switch(&mut options.remove_fillers, tr!("Füllwörter entfernen (äh, ähm, uh, um …)", "Remove filler words (äh, uh, um …)"));
+                        if options.remove_fillers {
+                            ui.text_input(&mut options.filler_words)
+                                .placeholder(tr!("Eigene Füllwörter, durch Kommas getrennt (optional)", "Own filler words, separated by commas (optional)"))
+                                .w_fill();
+                        }
+                        ui.switch(&mut options.correct_terms, tr!("Fachbegriffe aus der Liste richtig schreiben", "Spell terms from the list right"))
+                            .tooltip(tr!("Ein Wort, das einem Begriff der Liste sehr ähnelt, wird durch ihn ersetzt", "A word very close to a term of the list is replaced by it"));
+                        let templates = dictation::templates();
+                        let mut template = templates.iter().find(|(k, _)| *k == options.template).map_or("", |t| t.0);
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(tr!("Mit dem Sprachmodell", "With the language model")).text_sm();
+                            if ui.select(&mut template, &templates).w(200).changed() {
+                                options.template = template.to_string();
+                            }
+                        });
+                        if options.template == "custom" {
+                            ui.text_input(&mut options.custom_prompt)
+                                .placeholder(tr!("Anweisung, z. B. „Schreib es als freundliche Slack-Nachricht.“", "Instructions, e.g. \"Write it as a friendly Slack message.\""))
+                                .multiline(2)
+                                .w_fill();
+                        }
+                        ui.switch(&mut options.restore_clipboard, tr!("Zwischenablage danach wiederherstellen", "Restore the clipboard afterwards"));
+                        ui.switch(&mut options.append_space, tr!("Leerzeichen anhängen", "Append a space"));
+                        ui.switch(&mut options.press_enter, tr!("Danach Enter drücken (z. B. zum Absenden im Chat)", "Press Enter afterwards (e.g. to send in a chat)"));
+                        ui.text_input(&mut self.dictation_hook).placeholder(tr!("Eigener Befehl danach, z. B. ~/bin/aufraeumen.sh (optional)", "Own command afterwards, e.g. ~/bin/cleanup.sh (optional)")).w_fill();
+                        if ui.button(tr!("Verlauf der Diktate", "Dictation history")).icon(IconName::Text).outline().small().clicked() {
+                            open_history = true;
+                        }
+                    });
+                let unload = [
+                    (0u32, tr!("Nie", "Never")),
+                    (5, tr!("Nach 5 Minuten", "After 5 minutes")),
+                    (10, tr!("Nach 10 Minuten", "After 10 minutes")),
+                    (30, tr!("Nach 30 Minuten", "After 30 minutes")),
+                    (60, tr!("Nach einer Stunde", "After an hour")),
+                ];
+                ui.field(tr!("Modelle aus dem Speicher nehmen", "Free the models' memory"))
+                    .description(tr!("Whisper und das lokale Sprachmodell geben Arbeits- und Grafikspeicher frei, wenn sie so lange nicht gebraucht wurden; beim nächsten Mal werden sie neu geladen.", "Whisper and the local language model free their memory, on the graphics card too, when unused for this long; they are loaded again next time."))
+                    .children(|ui| {
+                        ui.select(&mut self.unload_minutes, &unload).w_fill();
                     });
                 ui.row().gap(8).items_center().children(|ui| {
                     if ui.button(tr!("Debug-Protokoll öffnen", "Open debug log")).icon(IconName::Text).outline().small().clicked() {
@@ -1228,6 +1353,13 @@ impl Transcriber {
                 }
             });
         });
+        self.unload_after.store(self.unload_minutes, Ordering::Relaxed);
+        if open_history {
+            self.dictation_history = Some(dictation::history());
+            ui.close_dialog("settings");
+            ui.open_dialog("dictations");
+        }
+        self.dictation_history_dialog(ui);
         if gpu_download {
             let notify = self.notify(ui);
             self.gpu_install = Some(0.0);
@@ -2006,6 +2138,48 @@ impl Transcriber {
             })();
             notify.send(Event::Retranscribed(id, range, result));
         });
+    }
+
+    /// The last dictations, newest first, each to copy again: a paste that failed is not lost.
+    fn dictation_history_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(entries) = &self.dictation_history else { return };
+        let mut copy: Option<String> = None;
+        ui.dialog("dictations").title(tr!("Verlauf der Diktate", "Dictation history")).children(|ui| {
+            ui.column().w(460).gap(12).children(|ui| {
+                if entries.is_empty() {
+                    ui.text(tr!("Noch nichts diktiert.", "Nothing dictated yet.")).muted();
+                }
+                ui.scroll().w_fill().max_h(480.0).children(|ui| {
+                    // A fixed width: the scroll area would otherwise widen to the longest line.
+                    ui.column().w(448).gap(12).children(|ui| {
+                        for (i, entry) in entries.iter().enumerate() {
+                            ui.key(i, |ui| {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        ui.text(&entry.time).muted().text_sm();
+                                        ui.spacer();
+                                        if ui.button("").icon(IconName::Copy).ghost().small().tooltip(tr!("Kopieren", "Copy")).clicked() {
+                                            copy = Some(entry.text.clone());
+                                        }
+                                    });
+                                    ui.text(entry.text.trim_end());
+                                    if entry.heard.trim() != entry.text.trim() {
+                                        ui.text(tr!("Gehört: {}", "Heard: {}", entry.heard)).muted().text_sm();
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+            });
+        });
+        if let Some(text) = copy {
+            ui.copy_text(&text);
+            ui.toast(tr!("In die Zwischenablage kopiert", "Copied to the clipboard"));
+        }
+        if ui.dialog_dismissed("dictations") {
+            self.dictation_history = None;
+        }
     }
 
     /// Name, place, occasion, keywords and notes of the open transcript.
@@ -3029,6 +3203,9 @@ mod finished_tests {
         if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("details") {
             app.details = Some(doc::Details { place: "Vereinsheim".into(), occasion: "Abteilungssitzung".into(), ..Default::default() });
         }
+        if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("dictations") {
+            app.dictation_history = Some(dictation::history());
+        }
         if std::env::var("TRANSCRIBER_DIALOG").as_deref() == Ok("correct") {
             app.correction = Some(Correction {
                 segment: 2,
@@ -3043,7 +3220,9 @@ mod finished_tests {
         if std::env::var("TRANSCRIBER_EMPTY").is_ok() {
             app.doc = None;
         }
-        let mut target = cpui::Offscreen::new(1320.0, 860.0, 1.0).unwrap();
+        // `TRANSCRIBER_HEIGHT` renders taller, to see all of a long dialog.
+        let height = std::env::var("TRANSCRIBER_HEIGHT").ok().and_then(|h| h.parse().ok()).unwrap_or(860.0);
+        let mut target = cpui::Offscreen::new(1320.0, height, 1.0).unwrap();
         let theme = if std::env::var("TRANSCRIBER_DARK").is_ok() { cpui::Theme::dark() } else { cpui::Theme::light() };
         let mut ctx = cpui::Context::new(theme);
         // `TRANSCRIBER_DIALOG` names a dialog to show open.

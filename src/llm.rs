@@ -41,14 +41,29 @@ pub struct Backend {
 }
 
 impl Backend {
+    /// Whether a request can start right away: Claude always, the local model once llama.cpp
+    /// and the model are downloaded.
+    pub fn ready(&self) -> bool {
+        match self.provider {
+            Provider::Local => server_path().is_file() && llm_dir().join(MODEL_FILE).is_file(),
+            Provider::Claude => true,
+        }
+    }
+
     /// Sends one request with instructions and text, and returns the answer. `status` hears
     /// what is going on, such as a download on first use.
     pub fn ask(&self, system: &str, user: &str, mut status: impl FnMut(String)) -> Result<String> {
         match self.provider {
             Provider::Local => {
-                let port = ensure_local(&mut status)?;
-                status(tr!("Sprachmodell schreibt…", "Language model is writing…").into());
-                ask_local(port, system, user)
+                use std::sync::atomic::Ordering;
+                ASKING.fetch_add(1, Ordering::SeqCst);
+                let answer = ensure_local(&mut status).and_then(|port| {
+                    status(tr!("Sprachmodell schreibt…", "Language model is writing…").into());
+                    ask_local(port, system, user)
+                });
+                *USED.lock().unwrap() = Some(std::time::Instant::now());
+                ASKING.fetch_sub(1, Ordering::SeqCst);
+                answer
             }
             Provider::Claude => {
                 status(tr!("Claude schreibt…", "Claude is writing…").into());
@@ -78,6 +93,28 @@ const LLAMA_ARCHIVE: (&str, &str) = if cfg!(windows) {
 
 /// The running server and its port; it ends with the app.
 static SERVER: Mutex<Option<(Child, u16)>> = Mutex::new(None);
+
+/// When the local model last answered, and how many requests are under way.
+static USED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static ASKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Ends the local model's server when it has not answered for `idle`, which frees its memory on
+/// the graphics card; the next request starts it again. Returns whether it did.
+pub fn stop_if_idle(idle: Duration) -> bool {
+    use std::sync::atomic::Ordering;
+    if ASKING.load(Ordering::SeqCst) > 0 || USED.lock().unwrap().is_some_and(|t| t.elapsed() < idle) {
+        return false;
+    }
+    let Ok(mut server) = SERVER.try_lock() else { return false };
+    match server.take() {
+        Some((mut child, _)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        }
+        None => false,
+    }
+}
 
 /// A port nothing listens on, from the system.
 fn free_port() -> Result<u16> {
@@ -464,7 +501,7 @@ pub fn similar_terms(word: &str, terms: &str) -> Vec<String> {
     close.into_iter().map(|(_, t)| t).collect()
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.chars().enumerate() {

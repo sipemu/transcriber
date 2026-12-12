@@ -38,6 +38,10 @@ pub struct Settings {
     pub dictation_hook: String,
     /// The folder kept in step with the cloud, where "Ablegen" puts a meeting; empty if unset.
     pub cloud_dir: String,
+    /// What happens to dictated text before it is pasted.
+    pub dictation: crate::dictation::Options,
+    /// Minutes after which unused models leave memory; 0 keeps them.
+    pub unload_minutes: u32,
 }
 
 impl Default for Settings {
@@ -59,6 +63,8 @@ impl Default for Settings {
             dictation_hook: String::new(),
             export_unsure: true,
             cloud_dir: String::new(),
+            dictation: crate::dictation::Options::default(),
+            unload_minutes: 10,
         }
     }
 }

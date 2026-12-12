@@ -248,8 +248,20 @@ Command) to use them from anywhere. `install.sh` puts the program at
 | `transcriber file.mp3 …` | Transcribe files |
 | `transcriber --toggle-dictation` | Dictate into any window: press once and speak, press again and the text is typed where your cursor is |
 
-For dictation, a command in the settings can clean up the text first, such as a script that
-removes filler words; it gets the text on its input and prints the result.
+Before dictated text is pasted, Transcriber can (Settings → Dictation):
+
+- **remove filler words** such as "äh", "ähm", "uh" and "um", or a list of your own;
+- **spell terms right**: a word very close to one in your list of terms becomes that term;
+- **rewrite it with the language model** after a template: clean up, as an email, as bullet
+  points, or your own instructions. This uses the model chosen for minutes, so with the local
+  one nothing leaves your computer;
+- run **your own command**, which gets the text on its input and prints the result;
+- put back what the **clipboard** held before, add a **space**, or press **Enter** afterwards
+  (to send a chat message, for example).
+
+Every dictation is kept in the **dictation history**, as heard and as pasted, to copy again if a
+paste went wrong. Whisper and the local language model leave memory, on the graphics card too,
+after 10 minutes without use (adjustable in the settings).
 
 ## Privacy and where your data lives
 

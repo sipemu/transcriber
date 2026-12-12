@@ -1,4 +1,5 @@
-//! Pastes into whatever window has the keyboard by pressing Ctrl+V. On Linux on a virtual
+//! Pastes into whatever window has the keyboard by pressing Ctrl+V, and Enter after it if
+//! asked. On Linux on a virtual
 //! keyboard (uinput), which works on Wayland and X11 alike and needs no extra program; the
 //! desktop session usually grants the logged-in user access to /dev/uinput. On Windows with
 //! `SendInput`, on macOS with Cmd+V through System Events.
@@ -9,16 +10,21 @@ use anyhow::{Context, Result, bail};
 use crate::tr;
 
 #[cfg(target_os = "linux")]
-pub use linux::ctrl_v;
+pub use linux::paste;
 #[cfg(windows)]
-pub use windows::ctrl_v;
+pub use windows::paste;
 
-/// Presses Cmd+V through System Events, which macOS allows once the app has the
-/// Accessibility permission.
+/// Presses Cmd+V, and Return with `enter`, through System Events, which macOS allows once the
+/// app has the Accessibility permission.
 #[cfg(target_os = "macos")]
-pub fn ctrl_v() -> Result<()> {
+pub fn paste(enter: bool) -> Result<()> {
+    let mut script = String::from("tell application \"System Events\"\nkeystroke \"v\" using command down\n");
+    if enter {
+        script.push_str("delay 0.05\nkey code 36\n");
+    }
+    script.push_str("end tell");
     let pressed = crate::platform::command("osascript")
-        .args(["-e", "tell application \"System Events\" to keystroke \"v\" using command down"])
+        .args(["-e", &script])
         .status()
         .is_ok_and(|s| s.success());
     if !pressed {
@@ -34,7 +40,7 @@ pub fn ctrl_v() -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-pub fn ctrl_v() -> Result<()> {
+pub fn paste(_enter: bool) -> Result<()> {
     bail!("{}", tr!("Einfügen geht hier nicht; der Text liegt in der Zwischenablage", "Pasting does not work here; the text is on the clipboard"))
 }
 
@@ -57,6 +63,7 @@ mod linux {
     const EV_KEY: u16 = 1;
     const KEY_LEFTCTRL: u16 = 29;
     const KEY_V: u16 = 47;
+    const KEY_ENTER: u16 = 28;
 
     /// `struct uinput_setup` from linux/uinput.h.
     #[repr(C)]
@@ -79,8 +86,8 @@ mod linux {
         value: i32,
     }
 
-    /// Presses and releases Ctrl+V once.
-    pub fn ctrl_v() -> Result<()> {
+    /// Presses and releases Ctrl+V once, then Enter with `enter`.
+    pub fn paste(enter: bool) -> Result<()> {
         let mut device = OpenOptions::new()
             .write(true)
             .open("/dev/uinput")
@@ -94,6 +101,7 @@ mod linux {
             if libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int) < 0
                 || libc::ioctl(fd, UI_SET_KEYBIT, KEY_LEFTCTRL as libc::c_int) < 0
                 || libc::ioctl(fd, UI_SET_KEYBIT, KEY_V as libc::c_int) < 0
+                || libc::ioctl(fd, UI_SET_KEYBIT, KEY_ENTER as libc::c_int) < 0
                 || libc::ioctl(fd, UI_DEV_SETUP, &setup as *const Setup) < 0
                 || libc::ioctl(fd, UI_DEV_CREATE) < 0
             {
@@ -111,7 +119,11 @@ mod linux {
             device.write_all(bytes)?;
             Ok(())
         };
-        for (code, value) in [(KEY_LEFTCTRL, 1), (KEY_V, 1), (KEY_V, 0), (KEY_LEFTCTRL, 0)] {
+        let mut keys = vec![(KEY_LEFTCTRL, 1), (KEY_V, 1), (KEY_V, 0), (KEY_LEFTCTRL, 0)];
+        if enter {
+            keys.extend([(KEY_ENTER, 1), (KEY_ENTER, 0)]);
+        }
+        for (code, value) in keys {
             send(EV_KEY, code, value)?;
             send(EV_SYN, 0, 0)?;
             std::thread::sleep(Duration::from_millis(15));
@@ -134,16 +146,20 @@ mod windows {
 
     const VK_CONTROL: u16 = 0x11;
     const VK_V: u16 = 0x56;
+    const VK_RETURN: u16 = 0x0D;
 
-    /// Presses and releases Ctrl+V once.
-    pub fn ctrl_v() -> Result<()> {
+    /// Presses and releases Ctrl+V once, then Enter with `enter`.
+    pub fn paste(enter: bool) -> Result<()> {
         let key = |vk: u16, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 },
             },
         };
-        let inputs = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
+        let mut inputs = vec![key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
+        if enter {
+            inputs.extend([key(VK_RETURN, false), key(VK_RETURN, true)]);
+        }
         // SAFETY: `inputs` is an array of initialized INPUT structures of the given size.
         let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != inputs.len() {

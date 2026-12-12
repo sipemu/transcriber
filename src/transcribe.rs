@@ -233,6 +233,8 @@ pub struct Segment {
 #[derive(Clone, Default)]
 pub struct Engine {
     loaded: Arc<Mutex<Option<(Model, WhisperContext)>>>,
+    /// When the loaded model last finished a transcription.
+    used: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 pub struct Callbacks {
@@ -244,6 +246,19 @@ pub struct Callbacks {
 }
 
 impl Engine {
+    /// Frees the Whisper model's memory, on the graphics card too, when it has not been used for
+    /// `idle`; it is loaded again by the next transcription. Returns whether it did.
+    pub fn unload_if_idle(&self, idle: std::time::Duration) -> bool {
+        // A transcription in progress holds the lock.
+        let Ok(mut loaded) = self.loaded.try_lock() else { return false };
+        let unused = self.used.lock().unwrap().is_none_or(|t| t.elapsed() >= idle);
+        if loaded.is_some() && unused {
+            *loaded = None;
+            return true;
+        }
+        false
+    }
+
     pub fn transcribe(
         &self,
         audio: &[f32],
@@ -335,6 +350,7 @@ impl Engine {
         }
 
         let result = state.full(params, input);
+        *self.used.lock().unwrap() = Some(std::time::Instant::now());
         if cancel.load(Ordering::Relaxed) {
             bail!("{}", tr!("Abgebrochen", "Cancelled"));
         }
