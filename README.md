@@ -1,7 +1,13 @@
 # Transcriber
 
 **Record a meeting, get a transcript that knows who said what, and minutes ready to send.**
-Everything runs on your own computer; no audio leaves it.
+
+> [!IMPORTANT]
+> **Everything runs on your own computer. No account, no cloud service, no upload.**
+> Recording, speech recognition, speaker recognition and even the minutes (with the default
+> local language model) happen offline. Your audio never leaves your machine.
+> The only exception is optional and off by default: if you choose **Claude** as the language
+> model for minutes and translations, the transcript *text* is sent to Anthropic.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark.png">
@@ -12,9 +18,10 @@ Everything runs on your own computer; no audio leaves it.
   Whisper does the speech recognition, on the graphics card if there is one.
 - **Tell speakers apart** and name them. Voices it has learned are named automatically next time.
 - **Minutes** with summary, topics, decisions, who does what and open questions, written by a
-  local language model or by Claude, each point linked to its place in the recording.
-- **Export** to Word, PDF, Markdown, text or subtitles, or **store** the whole meeting in a cloud
-  folder (Google Drive, Nextcloud, …).
+  language model on your own graphics card (or by Claude, if you opt in), each point linked to
+  its place in the recording.
+- **Export** to Word, PDF, Markdown, text or subtitles, or **store** the whole meeting in a
+  folder of your choice, which your own sync program can carry to Google Drive, Nextcloud, ….
 - **German or English** interface; the transcript itself can be in any language Whisper knows.
 
 Transcriber runs on Linux.
@@ -31,6 +38,28 @@ Transcriber runs on Linux.
 - [For developers](#for-developers)
 
 ## Install
+
+### Download
+
+1. Install `ffmpeg` (Arch: `sudo pacman -S ffmpeg`, Ubuntu: `sudo apt install ffmpeg`).
+2. Download the latest build from [Releases](https://github.com/sipemu/transcriber/releases/latest):
+   - `transcriber-…-linux-x86_64.tar.gz` uses the graphics card (Vulkan), recommended;
+   - `transcriber-…-linux-x86_64-cpu.tar.gz` runs on the processor only, for computers without
+     a Vulkan driver.
+3. Unpack it and install it for your user:
+
+   ```sh
+   tar -xzf transcriber-*-linux-x86_64.tar.gz
+   ./transcriber-*-linux-x86_64/install.sh
+   ```
+
+   Transcriber is now in the start menu. `install.sh --remove` takes it out again; your
+   transcripts stay.
+
+The builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later, any current
+Arch).
+
+### Build from source
 
 1. Install the tools it is built with. On Arch Linux and Manjaro:
 
@@ -52,8 +81,11 @@ Transcriber runs on Linux.
    This builds the app (a few minutes the first time) and adds **Transcriber** to the start menu.
    `./install.sh --remove` takes it out again; your transcripts stay.
 
-3. Start Transcriber. The first time, it offers to download the speech recognition model
-   (about 550 MB) and fetches the speaker models (about 35 MB).
+### First start
+
+The first time, Transcriber offers to download the speech recognition model (about 550 MB) and
+fetches the speaker models (about 35 MB). After that it works without internet; models can also
+be copied in by hand for computers that are never online (Settings → "Own models and installing without internet").
 
 No graphics card with Vulkan? In `install.sh`, change the line `./build.sh` to
 `./build.sh build --no-default-features`; you then need neither the Vulkan headers nor `shaderc`.
@@ -98,9 +130,10 @@ like `[00:42]`; click it to jump there. **AI → Translate** translates the tran
 The language model is chosen in the settings:
 
 - **Locally on the graphics card** (default): nothing leaves your computer. The first use
-  downloads about 4.8 GB (llama.cpp with Qwen2.5 7B).
-- **Claude (Anthropic):** more accurate; the transcript text is sent to Anthropic. Needs an API
-  key, entered in the settings or set as `ANTHROPIC_API_KEY`.
+  downloads about 4.8 GB (llama.cpp with Qwen2.5 7B); after that it runs offline.
+- **Claude (Anthropic)**, opt-in: more accurate, but the transcript text (not the audio) is
+  sent to Anthropic. Needs an API key, entered in the settings or set as `ANTHROPIC_API_KEY`.
+  This is the only setting that sends your content anywhere.
 
 **Export…** saves the transcript as:
 
@@ -128,7 +161,8 @@ per meeting, named by its start and title, such as `2026-12-11 1400 Board meetin
 (With the German interface the files are called `Protokoll.docx`, `Aufnahme`, `Transkript`.)
 Storing again updates the same folder, even after you rename the meeting.
 
-Transcriber only writes into the folder; a sync program takes it to the cloud. Choose a folder
+This is optional, and Transcriber itself never uploads anything: it only writes into the
+folder, and a sync program you set up yourself takes it to the cloud. Choose a folder
 your sync client keeps in step, such as the Nextcloud client's folder. For **Google Drive**, use
 [rclone](https://rclone.org/drive/):
 
@@ -170,9 +204,15 @@ removes filler words; it gets the text on its input and prints the result.
 
 ## Privacy and where your data lives
 
-Recording, speech recognition and speaker recognition run on your computer. Only these go out:
-the one-time downloads of models, and the transcript text if you choose Claude for minutes and
-translations.
+Recording, speech recognition, speaker recognition, minutes and translations all run on your
+computer, with no account and no telemetry. Transcriber goes online for two things only:
+
+- **Downloading models and tools** the first time they are needed: Whisper and the local
+  language model from Hugging Face, the speaker models and llama.cpp from their GitHub releases,
+  and, only if you switch speaker recognition to an NVIDIA card, NVIDIA's CUDA libraries. Every
+  download is checked against a fixed checksum. Nothing is sent but the download request.
+- **Claude**, only if you choose it in the settings: then the transcript text goes to Anthropic
+  for minutes and translations. The audio never does.
 
 Everything is kept in `~/.local/share/transcriber/`:
 
@@ -218,6 +258,13 @@ The screenshots come from the test `snapshot_finished`:
 LD_LIBRARY_PATH=target/release TRANSCRIBER_LANG=en TRANSCRIBER_SNAPSHOT=shot.ppm \
   ./build.sh test snapshot_finished -- --ignored
 ```
+
+### Releases
+
+Publishing a release on GitHub (Releases → Draft a new release, with a tag like `v0.2.0`) starts
+the workflow `.github/workflows/release.yml`. It builds the Vulkan and the CPU build on Ubuntu
+22.04 and attaches both archives, with their SHA256 sums, to the release after about 15 minutes.
+Actions → Release → Run workflow builds them without a release, as artifacts to try.
 
 Interface texts are written in place in both languages, `tr!("Speichern", "Save")`
 (`src/lang.rs`).

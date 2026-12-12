@@ -1,0 +1,84 @@
+# Builds the Linux downloads. Publishing a release on GitHub builds them and attaches them to it;
+# a manual run (Actions → Release → Run workflow) builds them as artifacts only, to try.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.variant }}
+    # The oldest supported Ubuntu, so that the binaries run on systems with glibc 2.35 or newer.
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: vulkan
+            suffix: ""
+            features: ""
+          - variant: cpu
+            suffix: "-cpu"
+            features: "--no-default-features"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev libasound2-dev pkg-config
+
+      # whisper.cpp's Vulkan backend wants newer headers and glslc than Ubuntu 22.04 has.
+      - name: Install the Vulkan SDK
+        if: matrix.variant == 'vulkan'
+        run: |
+          curl -sSfL https://sdk.lunarg.com/sdk/download/latest/linux/vulkan_sdk.tar.xz -o vulkan_sdk.tar.xz
+          mkdir -p "$RUNNER_TEMP/vulkan"
+          tar -xJf vulkan_sdk.tar.xz -C "$RUNNER_TEMP/vulkan"
+          sdk=$(echo "$RUNNER_TEMP"/vulkan/*/x86_64)
+          echo "VULKAN_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$sdk/lib" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.variant }}
+
+      - name: Build
+        run: ./build.sh build ${{ matrix.features }}
+
+      - name: Package
+        id: package
+        run: |
+          version="${{ github.event.release.tag_name || github.sha }}"
+          name="transcriber-${version}-linux-x86_64${{ matrix.suffix }}"
+          mkdir -p "dist/$name/assets"
+          cp target/release/transcriber target/release/libonnxruntime.so \
+             target/release/libsherpa-onnx-c-api.so install.sh README.md LICENSE "dist/$name/"
+          cp assets/transcriber.svg assets/transcriber-256.png assets/transcriber.desktop "dist/$name/assets/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            "dist/${{ steps.package.outputs.name }}.tar.gz" \
+            "dist/${{ steps.package.outputs.name }}.tar.gz.sha256" --clobber
+
+      - name: Keep as artifact
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}.tar.gz
