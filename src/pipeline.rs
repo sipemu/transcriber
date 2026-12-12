@@ -68,15 +68,14 @@ pub fn run(
     }
     let diarization = match settings.speakers {
         Speakers::Off => None,
-        mode => {
+        _ => {
             let audio = audio.clone();
             let send = send.clone();
             Some(std::thread::spawn(move || {
-                let count = match mode {
-                    Speakers::Count(n) => Some(n),
-                    _ => None,
-                };
-                diarize::diarize(&audio, count, |f| send(Update::Diarization(f)))
+                let started = std::time::Instant::now();
+                let turns = diarize::diarize_in_pieces(&audio, move |f| send(Update::Diarization(f)));
+                crate::log::line(format_args!("Sprechersuche: {:.1} s", started.elapsed().as_secs_f32()));
+                turns
             }))
         }
     };
@@ -98,8 +97,10 @@ pub fn run(
             move |s| send(Update::Segment(s))
         }),
     };
+    let started = std::time::Instant::now();
     let mut segments =
         engine.transcribe(&audio, settings.model, &settings.decode, cancel, callbacks)?;
+    crate::log::line(format_args!("Spracherkennung: {:.1} s für {:.0} s Audio", started.elapsed().as_secs_f32(), audio.len() as f32 / 16_000.0));
 
     let mut speakers = 0;
     let mut speaker_error = None;
@@ -109,14 +110,19 @@ pub fn run(
     if let Some(handle) = diarization {
         // Compare the voices of the sentences while the speaker clustering still runs.
         send(Update::Stage(tr!("Stimmen werden verglichen…", "Comparing voices…")));
+        let started = std::time::Instant::now();
         let matching = {
             let send = send.clone();
             speakers::embed_segments(&audio, &segments, &diarize::embedding_model(), move |f| {
                 send(Update::Matching(f))
             })
         };
+        crate::log::line(format_args!("Stimmen je Satz: {:.1} s für {} Sätze", started.elapsed().as_secs_f32(), segments.len()));
         send(Update::Stage(tr!("Sprecher werden zugeordnet…", "Assigning speakers…")));
-        match (handle.join(), matching) {
+        let waited = std::time::Instant::now();
+        let joined = handle.join();
+        crate::log::line(format_args!("Warten auf die Sprechersuche: {:.1} s", waited.elapsed().as_secs_f32()));
+        match (joined, matching) {
             (Ok(Ok(turns)), Ok(e)) => {
                 let pieces = diarize::split_at_turns(std::mem::take(&mut segments), &turns);
                 // Pieces cut out of a segment need embeddings of their own.
@@ -133,8 +139,16 @@ pub fn run(
                     segments.push(segment);
                 }
                 let raw: Vec<Option<usize>> = segments.iter().map(|s| s.speaker).collect();
-                let fixed = matches!(settings.speakers, Speakers::Count(_));
-                speakers = speakers::refine(&mut segments, &embeddings, fixed);
+                // A count asked for is reached from the automatic result: merging similar voices
+                // first, then the most similar ones until the count is left (the benchmark gave
+                // fewer errors so than sherpa-onnx clustering to the count).
+                speakers = speakers::refine(&mut segments, &embeddings, false);
+                if let Speakers::Count(n) = settings.speakers
+                    && speakers > n as usize
+                {
+                    speakers::merge_to(&mut segments, &embeddings, n as usize);
+                    speakers = speakers::refine(&mut segments, &embeddings, true);
+                }
                 diarize::mark_overlaps(&mut segments, &raw, &turns);
                 if crate::recorder::two_channels(file) {
                     let channels = crate::transcribe::load_channel(file, 0).and_then(|m| Ok((m, crate::transcribe::load_channel(file, 1)?)));

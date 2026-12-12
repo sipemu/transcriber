@@ -10,6 +10,8 @@ mod diarize;
 mod dictation;
 mod doc;
 mod download;
+#[cfg(test)]
+mod eval;
 mod export;
 mod gpu;
 mod lang;

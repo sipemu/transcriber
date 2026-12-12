@@ -190,8 +190,9 @@ similarity than usual, since that person is likely in the meeting.
 
 - **Terms:** names, product names and jargon that come up. Whisper then spells them right more
   often. Keep one list per customer or kind of meeting.
-- **Number of speakers:** "Automatic" is right most of the time; if you know how many people
-  talk, choose it (2–6), which is more reliable.
+- **Number of speakers:** leave it on "Automatic": in the benchmark below it assigned speakers
+  best. Choose a number (2–6) when automatic finds too many; the closest voices are then merged
+  until that many are left.
 - **Voices:** record about 30 seconds of a person, or save a speaker from a finished transcript
   (▾ next to the speaker → "Save as voice"). Later transcripts name that person by themselves.
   Each further meeting you add ("Add to the voice …") makes the voice more reliable; it is the
@@ -379,6 +380,29 @@ sherpa-onnx's GPU build and NVIDIA's CUDA 11 libraries (about 1.5 GB, 2.7 GB unp
 its data folder and starts itself again with them. On an RTX 4060 that was about 1.5 times
 faster; sherpa-onnx gives the card one piece of audio at a time.
 
+### Benchmark
+
+`eval/voxpopuli_meetings.py` builds six German conversations of two to six speakers from
+VoxPopuli (CC0), with a reference of who said what when. The ignored test `benchmark` in
+`src/eval.rs` transcribes them and measures the word error rate (WER), the diarization error
+rate (DER, on 10 ms frames under the best mapping of speakers) and the speaker count:
+
+```sh
+uv run --with pyarrow --with numpy --with soundfile eval/voxpopuli_meetings.py \
+  <voxpopuli de test parquet> eval/data/voxpopuli
+LD_LIBRARY_PATH=target/release TRANSCRIBER_BENCH=eval/data/voxpopuli \
+  ./build.sh test benchmark -- --ignored --nocapture   # TRANSCRIBER_FIXED=1: true counts
+```
+
+With large-v3-turbo (q5) on an RTX 4060, December 2026:
+
+| Speakers | WER | DER | Count right | Time for 47 min |
+|---|---|---|---|---|
+| Automatic, before pieces | 14.6 % | 11.9 % | 5 of 6 | 513 s |
+| Automatic, in pieces | 14.6 % | 11.9 % | 5 of 6 | 309 s |
+| Fixed, sherpa-onnx clustering to the count (before) | 14.6 % | 21.9 % | 3 of 6 | 473 s |
+| Fixed, automatic then merged to the count (now) | 14.6 % | 14.2 % | 6 of 6 | 360 s |
+
 ### How speakers are found
 
 1. Silero VAD cuts out the pauses; Whisper transcribes the speech into sentences with word
@@ -395,7 +419,7 @@ faster; sherpa-onnx gives the card one piece of audio at a time.
 The thresholds were chosen on seven meetings of known speaker count, all with one room
 microphone: a German one with five people and six English
 [AMI](https://groups.inf.ed.ac.uk/ami/corpus/) meetings with four. The automatic count was right
-in four and one off in three, so a fixed count is more reliable when it is known. Someone who
+in four and one off in three. Someone who
 speaks less than 2 % of the time is given to another speaker. The comparison is the ignored
 test `compare_settings` in `src/speakers.rs`.
 
@@ -421,7 +445,10 @@ LD_LIBRARY_PATH=target/release TRANSCRIBER_EVAL=talk.cache:3,other.cache:5 \
 - whisper.cpp's own VAD only runs in `whisper_full`, not in the state-based call whisper-rs
   makes, so the app cuts the silence itself.
 - Beam search did not finish on the Vulkan backend, so decoding is greedy.
-- Speaker diarization runs on the CPU and takes about 10 minutes per hour of audio.
+- Speaker diarization runs on the CPU. sherpa-onnx uses hardly more than one core and its time
+  grows faster than the audio, so recordings over six minutes are searched in pieces of at
+  least three minutes at once, one per two cores, and the voices joined afterwards: 40 % less
+  time on the benchmark at the same accuracy (shorter pieces were barely faster and worse).
 
 ## License
 

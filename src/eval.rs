@@ -1,0 +1,206 @@
+//! The benchmark: transcribes conversations whose words and speakers are known and measures the
+//! word error rate (WER), the diarization error rate (DER), the speaker count and the time.
+//! The conversations come from `eval/voxpopuli_meetings.py`: `<name>.wav` with `<name>.json`.
+//!
+//! ```sh
+//! LD_LIBRARY_PATH=target/release TRANSCRIBER_BENCH=eval/data/voxpopuli \
+//!   ./build.sh test benchmark -- --ignored --nocapture
+//! ```
+//!
+//! `TRANSCRIBER_MODEL` picks the Whisper model (default large-v3-turbo q5), `TRANSCRIBER_FIXED`
+//! gives the pipeline the true speaker count, `TRANSCRIBER_BENCH_OUT` also writes the table to a
+//! file.
+
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::transcribe::Segment;
+
+/// One utterance of the reference.
+#[derive(Deserialize)]
+pub struct Utterance {
+    pub start: f32,
+    pub end: f32,
+    pub speaker: String,
+    pub text: String,
+}
+
+/// Lower-case words without punctuation, for comparing texts.
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Word error rate: substitutions, insertions and deletions over the reference's words.
+pub fn wer(reference: &str, hypothesis: &str) -> f32 {
+    let (r, h) = (words(reference), words(hypothesis));
+    let mut row: Vec<usize> = (0..=h.len()).collect();
+    for (i, rw) in r.iter().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, hw) in h.iter().enumerate() {
+            let next = (row[j + 1] + 1).min(row[j] + 1).min(previous + usize::from(rw != hw));
+            previous = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[h.len()] as f32 / r.len().max(1) as f32
+}
+
+/// Diarization error rate on 10 ms frames: missed speech, false alarms and confusion over the
+/// reference's speech, with the hypothesis' speakers mapped to the reference's in the best way.
+pub fn der(reference: &[Utterance], hypothesis: &[Segment]) -> f32 {
+    let frame = |t: f32| (t * 100.0).round().max(0.0) as usize;
+    let length = reference.iter().map(|u| frame(u.end)).chain(hypothesis.iter().map(|s| frame(s.end))).max().unwrap_or(0);
+    let mut names: Vec<&str> = Vec::new();
+    let mut truth: Vec<Option<usize>> = vec![None; length];
+    for u in reference {
+        let id = names.iter().position(|n| *n == u.speaker).unwrap_or_else(|| {
+            names.push(&u.speaker);
+            names.len() - 1
+        });
+        truth[frame(u.start)..frame(u.end).min(length)].fill(Some(id));
+    }
+    let mut guess: Vec<Option<usize>> = vec![None; length];
+    for s in hypothesis {
+        if let Some(sp) = s.speaker {
+            guess[frame(s.start)..frame(s.end).min(length)].fill(Some(sp));
+        }
+    }
+    let hyp_speakers = hypothesis.iter().filter_map(|s| s.speaker).max().map_or(0, |m| m + 1);
+    // Frames each pair of reference and hypothesis speaker share.
+    let mut shared = vec![vec![0usize; hyp_speakers]; names.len()];
+    let (mut missed, mut false_alarm, mut speech) = (0, 0, 0);
+    for (t, g) in truth.iter().zip(&guess) {
+        match (t, g) {
+            (Some(t), Some(g)) => shared[*t][*g] += 1,
+            (Some(_), None) => missed += 1,
+            (None, Some(_)) => false_alarm += 1,
+            (None, None) => {}
+        }
+        speech += usize::from(t.is_some());
+    }
+    let overlapping: usize = shared.iter().flatten().sum();
+    let confusion = overlapping - best_matching(&shared);
+    (missed + false_alarm + confusion) as f32 / speech.max(1) as f32
+}
+
+/// The most frames a one-to-one mapping of reference to hypothesis speakers gets right.
+fn best_matching(shared: &[Vec<usize>]) -> usize {
+    fn go(shared: &[Vec<usize>], row: usize, used: &mut Vec<bool>) -> usize {
+        if row == shared.len() {
+            return 0;
+        }
+        // The reference speaker may also go unmatched.
+        let mut best = go(shared, row + 1, used);
+        for col in 0..used.len() {
+            if !used[col] {
+                used[col] = true;
+                best = best.max(shared[row][col] + go(shared, row + 1, used));
+                used[col] = false;
+            }
+        }
+        best
+    }
+    let columns = shared.first().map_or(0, Vec::len);
+    go(shared, 0, &mut vec![false; columns])
+}
+
+/// Reads a conversation's reference.
+pub fn reference(wav: &Path) -> anyhow::Result<Vec<Utterance>> {
+    Ok(serde_json::from_slice(&std::fs::read(wav.with_extension("json"))?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utterance(start: f32, end: f32, speaker: &str, text: &str) -> Utterance {
+        Utterance { start, end, speaker: speaker.into(), text: text.into() }
+    }
+
+    fn segment(start: f32, end: f32, speaker: usize) -> Segment {
+        Segment { start, end, speaker: Some(speaker), ..Segment::default() }
+    }
+
+    #[test]
+    fn counts_word_errors() {
+        assert_eq!(wer("Guten Morgen, alle zusammen.", "guten morgen alle zusammen"), 0.0);
+        assert_eq!(wer("eins zwei drei vier", "eins drei vier fünf"), 0.5);
+    }
+
+    #[test]
+    fn counts_speaker_errors_under_the_best_mapping() {
+        let reference = [utterance(0.0, 10.0, "a", ""), utterance(10.0, 20.0, "b", "")];
+        // Speaker numbers swapped: no error.
+        assert_eq!(der(&reference, &[segment(0.0, 10.0, 1), segment(10.0, 20.0, 0)]), 0.0);
+        // Half of b given to a: a quarter of the speech confused.
+        assert!((der(&reference, &[segment(0.0, 15.0, 0), segment(15.0, 20.0, 1)]) - 0.25).abs() < 1e-3);
+        // Nothing found: all missed.
+        assert_eq!(der(&reference, &[]), 1.0);
+    }
+
+    /// Runs the pipeline on every conversation in `TRANSCRIBER_BENCH` and prints a table; run
+    /// with `--ignored`.
+    #[test]
+    #[ignore]
+    fn benchmark() {
+        use crate::pipeline::{Settings, Speakers, run};
+        use crate::transcribe::{Decode, Engine, MODELS};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::var("TRANSCRIBER_BENCH").expect("TRANSCRIBER_BENCH");
+        let file = std::env::var("TRANSCRIBER_MODEL").unwrap_or("ggml-large-v3-turbo-q5_0.bin".into());
+        let model = *MODELS.iter().find(|m| m.file == file).expect("model");
+        let fixed = std::env::var("TRANSCRIBER_FIXED").is_ok();
+        let engine = Engine::default();
+        let mut wavs: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+        wavs.sort();
+        let mut table = format!(
+            "model {}, speakers {}\n\n| Conversation | Minutes | WER | DER | Speakers (true) | Seconds |\n|---|---|---|---|---|---|\n",
+            model.file,
+            if fixed { "fixed" } else { "automatic" }
+        );
+        let (mut total_wer, mut total_der, mut right, mut seconds_all) = (0.0, 0.0, 0, 0.0);
+        for wav in &wavs {
+            let reference = reference(wav).unwrap();
+            let truth = reference.iter().map(|u| u.speaker.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+            let speakers = if fixed { Speakers::Count(truth as u32) } else { Speakers::Auto };
+            let decode = Decode { language: Some("de"), skip_silence: true, ..Decode::default() };
+            let started = std::time::Instant::now();
+            let transcript = run(wav, Settings { model, decode, speakers }, &engine, &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+            let seconds = started.elapsed().as_secs_f32();
+            let said: String = reference.iter().map(|u| u.text.as_str()).collect::<Vec<_>>().join(" ");
+            let heard: String = transcript.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+            let (w, d) = (wer(&said, &heard), der(&reference, &transcript.segments));
+            let minutes = reference.last().map_or(0.0, |u| u.end) / 60.0;
+            total_wer += w;
+            total_der += d;
+            right += usize::from(transcript.speakers == truth);
+            seconds_all += seconds;
+            let name = wav.file_stem().unwrap().to_string_lossy();
+            table += &format!(
+                "| {name} | {minutes:.1} | {:.1} % | {:.1} % | {} ({truth}) | {seconds:.0} |\n",
+                w * 100.0,
+                d * 100.0,
+                transcript.speakers
+            );
+            println!("{name}: WER {:.1} %, DER {:.1} %, {} of {truth} speakers, {seconds:.0} s", w * 100.0, d * 100.0, transcript.speakers);
+        }
+        let n = wavs.len().max(1) as f32;
+        table += &format!(
+            "| **Mean** | | **{:.1} %** | **{:.1} %** | {right} of {} right | {seconds_all:.0} |\n",
+            total_wer / n * 100.0,
+            total_der / n * 100.0,
+            wavs.len()
+        );
+        println!("\n{table}");
+        if let Ok(out) = std::env::var("TRANSCRIBER_BENCH_OUT") {
+            std::fs::write(out, &table).unwrap();
+        }
+    }
+}

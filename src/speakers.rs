@@ -295,6 +295,36 @@ fn refine_with(
     speakers
 }
 
+/// Merges the most similar pair of speakers until at most `count` are left, for a count the user
+/// chose when the speakers were found piece by piece. Returns how many are left.
+pub fn merge_to(segments: &mut [Segment], embeddings: &[Option<Vec<f32>>], count: usize) -> usize {
+    let mut speakers = renumber(segments);
+    while speakers > count.max(1) {
+        let c = centroids(segments, embeddings, speakers);
+        let mut best: Option<(usize, usize, f32)> = None;
+        for a in 0..speakers {
+            for b in a + 1..speakers {
+                // A speaker without a voice of their own goes first.
+                let sim = match (&c[a], &c[b]) {
+                    (Some(ca), Some(cb)) => dot(ca, cb),
+                    _ => f32::INFINITY,
+                };
+                if best.is_none_or(|(_, _, s)| sim > s) {
+                    best = Some((a, b, sim));
+                }
+            }
+        }
+        let Some((a, b, _)) = best else { break };
+        for s in segments.iter_mut() {
+            if s.speaker == Some(b) {
+                s.speaker = Some(a);
+            }
+        }
+        speakers = renumber(segments);
+    }
+    speakers
+}
+
 /// Gives each segment with an embedding its most similar speaker; the others take the speaker
 /// of the nearest segment that has one.
 fn assign(segments: &mut [Segment], embeddings: &[Option<Vec<f32>>], speakers: usize) {

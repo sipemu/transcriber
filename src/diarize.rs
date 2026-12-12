@@ -77,10 +77,65 @@ pub fn ensure_models(mut progress: impl FnMut(f32)) -> Result<()> {
 /// Finds who speaks when in 16 kHz mono audio. `speakers` fixes their number; `None` estimates it.
 /// Speakers are numbered from 0 in the order they first speak.
 pub fn diarize(audio: &[f32], speakers: Option<u32>, progress: impl FnMut(f32)) -> Result<Vec<Turn>> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as i32;
+    diarize_with(audio, speakers, threads, progress)
+}
+
+/// The shortest piece a long recording is cut into for `diarize_in_pieces`.
+const MIN_PART_SECONDS: f32 = 180.0;
+
+/// How many pieces `diarize_in_pieces` cuts `seconds` of audio into: one per two cores, each at
+/// least `MIN_PART_SECONDS` long.
+pub fn pieces_for(seconds: f32) -> usize {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()) / 2;
+    ((seconds / MIN_PART_SECONDS) as usize).clamp(1, workers.max(1))
+}
+
+/// Like `diarize` without a count, on pieces of the recording at once: sherpa-onnx uses hardly
+/// more than one core however many threads it gets, and its time grows faster than the audio.
+/// Each piece's speakers get numbers of their own; `speakers::refine` and `speakers::merge_to`
+/// join those that are the same voice, and reach a count the user chose.
+pub fn diarize_in_pieces(audio: &[f32], progress: impl FnMut(f32) + Send) -> Result<Vec<Turn>> {
+    let pieces = pieces_for(audio.len() as f32 / 16_000.0);
+    if pieces <= 1 {
+        return diarize(audio, None, progress);
+    }
+    let length = audio.len().div_ceil(pieces);
+    let done = std::sync::Mutex::new((vec![0.0f32; pieces], progress));
+    let results: Vec<Result<Vec<Turn>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = audio
+            .chunks(length)
+            .enumerate()
+            .map(|(i, piece)| {
+                let done = &done;
+                scope.spawn(move || {
+                    diarize_with(piece, None, 2, |f| {
+                        let mut guard = done.lock().unwrap();
+                        guard.0[i] = f;
+                        let mean = guard.0.iter().sum::<f32>() / guard.0.len() as f32;
+                        (guard.1)(mean);
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| bail!("diarization thread"))).collect()
+    });
+    let mut turns = Vec::new();
+    let mut base = 0;
+    for (i, result) in results.into_iter().enumerate() {
+        let offset = (i * length) as f32 / 16_000.0;
+        let piece = result?;
+        let count = piece.iter().map(|t| t.speaker + 1).max().unwrap_or(0);
+        turns.extend(piece.into_iter().map(|t| Turn { start: t.start + offset, end: t.end + offset, speaker: base + t.speaker }));
+        base += count;
+    }
+    Ok(turns)
+}
+
+fn diarize_with(audio: &[f32], speakers: Option<u32>, threads: i32, progress: impl FnMut(f32)) -> Result<Vec<Turn>> {
     let segmentation = path_cstring(segmentation_model())?;
     let embedding = path_cstring(embedding_model())?;
     let provider = CString::new(crate::diarize::provider()).unwrap();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) as i32;
 
     let config = sys::SherpaOnnxOfflineSpeakerDiarizationConfig {
         segmentation: sys::SherpaOnnxOfflineSpeakerSegmentationModelConfig {
