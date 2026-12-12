@@ -193,7 +193,8 @@ jobs:
           name="transcriber-${version}-macos-arm64"
           app="dist/$name/Transcriber.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp target/release/transcriber target/release/*.dylib "$app/Contents/MacOS/"
+          # -a keeps libonnxruntime.dylib a link to the versioned library rather than a second copy.
+          cp -a target/release/transcriber target/release/*.dylib "$app/Contents/MacOS/"
           sed "s/@VERSION@/${version#v}/" assets/macos/Info.plist > "$app/Contents/Info.plist"
           mkdir transcriber.iconset
           for size in 16 32 128 256; do

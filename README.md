@@ -24,7 +24,7 @@
   folder of your choice, which your own sync program can carry to Google Drive, Nextcloud, ….
 - **German or English** interface; the transcript itself can be in any language Whisper knows.
 
-Transcriber runs on Linux and Windows.
+Transcriber runs on Linux, Windows and macOS (Apple Silicon).
 
 ## Contents
 
@@ -77,6 +77,26 @@ NVIDIA, AMD and Intel drivers include. Data lives in `%LOCALAPPDATA%\transcriber
 recognition on an NVIDIA card (CUDA) is Linux-only for now. For a keyboard shortcut, make a
 desktop shortcut to `transcriber.exe` with the argument `--toggle-recording` and set its
 "Shortcut key" in the shortcut's properties.
+
+### macOS
+
+> [!NOTE]
+> The macOS build is new and has so far only been built and tested automatically, not used on
+> a real Mac. Please [report](https://github.com/sipemu/transcriber/issues) what does not work.
+
+1. Install ffmpeg with [Homebrew](https://brew.sh): `brew install ffmpeg`.
+2. Download `transcriber-…-macos-arm64.zip` from
+   [Releases](https://github.com/sipemu/transcriber/releases/latest), unpack it and move
+   `Transcriber.app` to Applications. It is for Macs with Apple Silicon (M1 and later).
+3. The app is not notarized by Apple, so macOS blocks it the first time. Open it once, then
+   allow it under System Settings → Privacy & Security → "Open Anyway". Or, in a terminal:
+   `xattr -dr com.apple.quarantine /Applications/Transcriber.app`.
+
+Whisper and the local language model use the Mac's graphics through Metal. macOS asks for the
+microphone the first time you record. Dictation pastes with Cmd+V and needs Transcriber allowed
+under System Settings → Privacy & Security → Accessibility. Data lives in
+`~/Library/Application Support/transcriber`. Speaker recognition on an NVIDIA card is
+Linux-only.
 
 ### Build from source (Linux)
 
@@ -236,7 +256,8 @@ computer, with no account and no telemetry. Transcriber goes online for two thin
 - **Claude**, only if you choose it in the settings: then the transcript text goes to Anthropic
   for minutes and translations. The audio never does.
 
-Everything is kept in `~/.local/share/transcriber/` (Windows: `%LOCALAPPDATA%\transcriber`):
+Everything is kept in `~/.local/share/transcriber/` (Windows: `%LOCALAPPDATA%\transcriber`,
+macOS: `~/Library/Application Support/transcriber`):
 
 | Folder | Contents |
 |---|---|
@@ -285,8 +306,10 @@ LD_LIBRARY_PATH=target/release TRANSCRIBER_LANG=en TRANSCRIBER_SNAPSHOT=shot.ppm
 
 Publishing a release on GitHub (Releases → Draft a new release, with a tag like `v0.2.0`) starts
 the workflow `.github/workflows/release.yml`. It builds the Linux Vulkan and CPU builds on Ubuntu
-22.04 and the Windows build (with Vulkan and a bundled LGPL ffmpeg) on Windows, runs the tests
-there, and attaches the archives, with their SHA256 sums, to the release.
+22.04, the Windows build (with Vulkan and a bundled LGPL ffmpeg) on Windows, and
+`Transcriber.app` for Apple Silicon (Metal, signed ad hoc) on macOS; it runs the tests on each
+and attaches the archives, with their SHA256 sums, to the release. A macOS build from source
+needs `./build.sh build --no-default-features`, which leaves out Vulkan for Metal.
 Actions → Release → Run workflow builds them without a release, as artifacts to try.
 
 Interface texts are written in place in both languages, `tr!("Speichern", "Save")`
