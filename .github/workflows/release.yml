@@ -166,7 +166,7 @@ jobs:
   macos:
     name: macOS
     # Apple Silicon; Whisper and llama.cpp use its graphics through Metal.
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
