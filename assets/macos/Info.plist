@@ -24,6 +24,8 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Transcriber records meetings and dictation from the microphone. The audio stays on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Transcriber can record the computer's own sound, the other side of an online meeting. It stays on this Mac.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Transcriber pastes dictated text into the window in front through System Events.</string>
 </dict>

@@ -439,6 +439,10 @@ struct Transcriber {
     /// unloads them.
     unload_minutes: u32,
     unload_after: Arc<std::sync::atomic::AtomicU32>,
+    /// Recordings take the computer's own sound too (the other side of an online meeting).
+    system_audio: bool,
+    /// Whether the user was told that the computer's sound is missing from this recording.
+    system_warned: bool,
     /// The dictation being spoken.
     dictation: Option<Recording>,
     /// Whether dictated speech is being transcribed.
@@ -467,6 +471,7 @@ impl Default for Transcriber {
         let interface = lang::CHOICES.iter().find(|(code, _)| *code == saved.interface).map_or("system", |l| l.0);
         let saved_cloud = saved.cloud_dir.clone();
         let (saved_dictation, saved_unload) = (saved.dictation.clone(), saved.unload_minutes);
+        let saved_system_audio = saved.system_audio;
         let engine = Engine::default();
         let unload_after = Arc::new(std::sync::atomic::AtomicU32::new(saved_unload));
         unload_when_idle(engine.clone(), unload_after.clone());
@@ -529,6 +534,8 @@ impl Default for Transcriber {
             dictation_history: None,
             unload_minutes: saved_unload,
             unload_after,
+            system_audio: saved_system_audio,
+            system_warned: false,
             dictation: None,
             dictating: false,
             logged_error: None,
@@ -598,6 +605,7 @@ impl Transcriber {
             cloud_dir: self.cloud_dir.clone(),
             dictation: self.dictation_options.clone(),
             unload_minutes: self.unload_minutes,
+            system_audio: self.system_audio,
         }
     }
 
@@ -1037,8 +1045,9 @@ impl Transcriber {
         let notify = self.notify(ui);
         self.error = None;
         self.levels.clear();
-        let recording = Recording::start(path.clone(), move |r| notify.send(Event::Recorded(r)));
-        log::line(format_args!("Aufnahme gestartet: {}", path.display()));
+        let recording = Recording::start_with(path.clone(), self.system_audio, move |r| notify.send(Event::Recorded(r)));
+        self.system_warned = false;
+        log::line(format_args!("Aufnahme gestartet: {}{}", path.display(), if self.system_audio { ", mit Ton des Rechners" } else { "" }));
         if self.sounds {
             player::chime(true);
         }
@@ -1150,6 +1159,16 @@ impl Transcriber {
                     .disabled(busy)
                     .tooltip(tr!("Aufnahme starten (Strg+R)", "Start recording (Ctrl+R)"))
                     .clicked();
+                let (icon, tip) = if self.system_audio {
+                    (IconName::VolumeHigh, tr!("Nimmt auch den Ton des Rechners auf, für Online-Meetings: an", "Also records the computer's sound, for online meetings: on"))
+                } else {
+                    (IconName::VolumeOff, tr!("Nimmt auch den Ton des Rechners auf, für Online-Meetings: aus", "Also records the computer's sound, for online meetings: off"))
+                };
+                let toggle = ui.button("").icon(icon).disabled(busy).tooltip(tip);
+                let toggle = if self.system_audio { toggle.outline() } else { toggle.ghost() };
+                if toggle.clicked() {
+                    self.system_audio = !self.system_audio;
+                }
             }
             let open = ui
                 .button(tr!("Öffnen…", "Open…"))
@@ -1407,6 +1426,11 @@ impl Transcriber {
 
     fn controls(&mut self, ui: &mut Ui<'_>) {
         if let Some(recording) = &self.recording {
+            if !self.system_warned && let Some(e) = recording.system_error() {
+                self.system_warned = true;
+                log::line(format_args!("Ton des Rechners: {e}"));
+                self.notice = Some(e);
+            }
             if self.level_sampled.elapsed() >= Duration::from_millis(60) {
                 self.level_sampled = Instant::now();
                 self.levels.push_back(recording.level());

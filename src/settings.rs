@@ -42,6 +42,8 @@ pub struct Settings {
     pub dictation: crate::dictation::Options,
     /// Minutes after which unused models leave memory; 0 keeps them.
     pub unload_minutes: u32,
+    /// Record the computer's own sound beside the microphone, for online meetings.
+    pub system_audio: bool,
 }
 
 impl Default for Settings {
@@ -65,6 +67,7 @@ impl Default for Settings {
             cloud_dir: String::new(),
             dictation: crate::dictation::Options::default(),
             unload_minutes: 10,
+            system_audio: false,
         }
     }
 }
