@@ -1,9 +1,11 @@
-//! Learned voices: a name with a mean voice embedding, stored as one text file per voice.
-//! Speakers whose voice is close enough to a learned one get its name.
+//! Learned voices: a name with the voice of each meeting or recording it was learned from,
+//! and their mean, stored as one file per voice. Speakers whose voice is close enough to a
+//! learned one get its name.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::download::data_dir;
 use crate::transcribe::{Segment, load_audio};
@@ -24,10 +26,69 @@ const SILENCE_RMS: f32 = 0.0005;
 /// A learning recording needs this much speech.
 const MIN_SPEECH_SECONDS: f32 = 15.0;
 
+/// A learned voice: what it was learned from, and their mean.
 #[derive(Clone, Debug)]
 pub struct Voice {
     pub name: String,
+    /// The samples' mean voice, weighted by their speech, of length 1.
     pub embedding: Vec<f32>,
+    pub samples: Vec<Sample>,
+}
+
+/// The voice of one meeting or learning recording.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sample {
+    /// Where it comes from: the transcript's id, or the learning recording's name. A sample
+    /// from the same source replaces the earlier one.
+    pub source: String,
+    /// Seconds of speech in it, its weight in the mean.
+    pub seconds: f32,
+    pub embedding: Vec<f32>,
+}
+
+/// The weight of a voice saved before samples were kept: about one learning recording.
+const EARLIER_SECONDS: f32 = 30.0;
+
+impl Voice {
+    pub fn new(name: &str, samples: Vec<Sample>) -> Voice {
+        let len = samples.first().map_or(0, |s| s.embedding.len());
+        let mut sum = vec![0.0; len];
+        for sample in samples.iter().filter(|s| s.embedding.len() == len) {
+            sum.iter_mut().zip(&sample.embedding).for_each(|(a, b)| *a += b * sample.seconds);
+        }
+        let norm = sum.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            sum.iter_mut().for_each(|x| *x /= norm);
+        }
+        Voice { name: name.to_string(), embedding: sum, samples }
+    }
+
+    /// The voice with `sample` added, in place of an earlier one from the same source.
+    pub fn with(&self, sample: Sample) -> Voice {
+        let mut samples: Vec<Sample> = self.samples.iter().filter(|s| s.source != sample.source).cloned().collect();
+        samples.push(sample);
+        Voice::new(&self.name, samples)
+    }
+
+    /// Seconds of speech the voice was learned from.
+    pub fn seconds(&self) -> f32 {
+        self.samples.iter().map(|s| s.seconds).sum()
+    }
+
+    /// What it was learned from, as "3 Aufnahmen · 12 min".
+    pub fn extent(&self) -> String {
+        let minutes = (self.seconds() / 60.0).round().max(1.0);
+        match self.samples.len() {
+            1 => tr!("1 Aufnahme · {} min", "1 recording · {} min", minutes),
+            n => tr!("{} Aufnahmen · {} min", "{} recordings · {} min", n, minutes),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    name: String,
+    samples: Vec<Sample>,
 }
 
 fn voices_dir() -> PathBuf {
@@ -52,18 +113,33 @@ pub fn load() -> Vec<Voice> {
     voices
 }
 
+/// A voice file: JSON with its samples, or the earlier form of the name on one line and the
+/// mean voice on the next, which counts as one sample.
 fn read(path: &Path) -> Result<Voice> {
     let text = std::fs::read_to_string(path)?;
+    if let Ok(file) = serde_json::from_str::<File>(&text) {
+        return Ok(Voice::new(&file.name, file.samples));
+    }
     let (name, numbers) = text.split_once('\n').context(tr!("Stimmdatei ohne Werte", "Voice file without values"))?;
     let embedding = numbers.trim().split(',').map(|x| x.parse()).collect::<Result<_, _>>()?;
-    Ok(Voice { name: name.to_string(), embedding })
+    Ok(Voice::new(name, vec![Sample { source: String::new(), seconds: EARLIER_SECONDS, embedding }]))
 }
 
 pub fn save(voice: &Voice) -> Result<()> {
     std::fs::create_dir_all(voices_dir())?;
-    let numbers: Vec<String> = voice.embedding.iter().map(|x| x.to_string()).collect();
-    std::fs::write(file_of(&voice.name), format!("{}\n{}\n", voice.name, numbers.join(",")))?;
+    let file = File { name: voice.name.clone(), samples: voice.samples.clone() };
+    std::fs::write(file_of(&voice.name), serde_json::to_vec(&file)?)?;
     Ok(())
+}
+
+/// Adds `sample` to the voice called `name`, or starts that voice, and saves it.
+pub fn add(name: &str, sample: Sample) -> Result<Voice> {
+    let voice = match read(&file_of(name)) {
+        Ok(earlier) => earlier.with(sample),
+        Err(_) => Voice::new(name, vec![sample]),
+    };
+    save(&voice)?;
+    Ok(voice)
 }
 
 pub fn delete(name: &str) -> Result<()> {
@@ -71,8 +147,8 @@ pub fn delete(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Learns a voice from a recording of one person speaking.
-pub fn learn(name: &str, recording: &Path) -> Result<Voice> {
+/// The voice of a recording of one person speaking.
+pub fn learn(recording: &Path) -> Result<Sample> {
     let audio = load_audio(recording)?;
     let piece = (PIECE_SECONDS * 16_000.0) as usize;
     let levels: Vec<f32> = audio.chunks_exact(piece).map(rms).collect();
@@ -107,7 +183,8 @@ pub fn learn(name: &str, recording: &Path) -> Result<Voice> {
     diarize::ensure_models(|_| {})?;
     let embeddings = speakers::embed_segments(&audio, &pieces, &diarize::embedding_model(), |_| {})?;
     let centroid = speakers::centroids(&pieces, &embeddings, 1).remove(0);
-    Ok(Voice { name: name.to_string(), embedding: centroid.context(tr!("Keine Stimme erkannt", "No voice found"))? })
+    let source = recording.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Sample { source, seconds: speech, embedding: centroid.context(tr!("Keine Stimme erkannt", "No voice found"))? })
 }
 
 fn rms(samples: &[f32]) -> f32 {
@@ -150,17 +227,41 @@ mod tests {
     #[ignore]
     fn learns_from_recording() {
         let sample = std::env::var("TRANSCRIBER_SAMPLE").unwrap();
-        let voice = learn("Test", Path::new(&sample)).unwrap();
+        let voice = learn(Path::new(&sample)).unwrap();
         let norm: f32 = voice.embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
         println!("{} values, norm {norm:.3}", voice.embedding.len());
         assert!((norm - 1.0).abs() < 1e-3);
     }
 
     #[test]
+    fn grows_with_each_meeting_by_its_speech() {
+        let sample = |source: &str, seconds, embedding: Vec<f32>| Sample { source: source.into(), seconds, embedding };
+        let anna = Voice::new("Anna", vec![sample("a", 60.0, vec![1.0, 0.0])]);
+        let anna = anna.with(sample("b", 60.0, vec![0.0, 1.0]));
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((anna.embedding[0] - half).abs() < 1e-6 && (anna.embedding[1] - half).abs() < 1e-6);
+        assert_eq!(anna.seconds(), 120.0);
+        // The same meeting again replaces its sample rather than counting twice.
+        let anna = anna.with(sample("b", 180.0, vec![0.0, 1.0]));
+        assert_eq!((anna.samples.len(), anna.seconds()), (2, 240.0));
+        assert!(anna.embedding[1] > anna.embedding[0]);
+    }
+
+    #[test]
+    fn reads_earlier_voice_files_as_one_sample() {
+        let path = std::env::temp_dir().join(format!("transcriber-voice-{}.voice", std::process::id()));
+        std::fs::write(&path, "Anna\n0.6,0.8\n").unwrap();
+        let voice = read(&path).unwrap();
+        assert_eq!((voice.name.as_str(), voice.samples.len(), voice.seconds()), ("Anna", 1, EARLIER_SECONDS));
+        assert!((voice.embedding[0] - 0.6).abs() < 1e-6);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn each_voice_names_one_speaker() {
         let voices = vec![
-            Voice { name: "Anna".into(), embedding: vec![1.0, 0.0] },
-            Voice { name: "Ben".into(), embedding: vec![0.0, 1.0] },
+            Voice { name: "Anna".into(), embedding: vec![1.0, 0.0], samples: Vec::new() },
+            Voice { name: "Ben".into(), embedding: vec![0.0, 1.0], samples: Vec::new() },
         ];
         // Speakers 0 and 2 both resemble Anna, 2 more so; 0 also resembles Ben. Speaker 1
         // resembles nobody.

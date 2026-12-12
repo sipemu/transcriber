@@ -130,8 +130,11 @@ Every transcript is saved by itself and listed in the **History** on the left.
   often. Keep one list per customer or kind of meeting.
 - **Number of speakers:** "Automatic" is right most of the time; if you know how many people
   talk, choose it (2–6), which is more reliable.
-- **Voices:** record about 30 seconds of a person, or save a speaker from a finished transcript.
-  Later transcripts name that person by themselves.
+- **Voices:** record about 30 seconds of a person, or save a speaker from a finished transcript
+  (▾ next to the speaker → "Save as voice"). Later transcripts name that person by themselves.
+  Each further meeting you add ("Add to the voice …") makes the voice more reliable; it is the
+  mean of all of them, weighted by how long the person spoke. Adding the same meeting again
+  replaces its earlier contribution.
 - **Fixing speakers:** merge two speakers who are really one person, move a paragraph to
   another speaker, or add a speaker the recognition missed. Paragraphs where the speaker is
   uncertain, or where two people talk at once, are marked.

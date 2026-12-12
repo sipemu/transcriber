@@ -685,7 +685,7 @@ impl Transcriber {
                     let notify = self.notify(ui);
                     self.learning = true;
                     std::thread::spawn(move || {
-                        let result = voices::learn(&name, &path);
+                        let result = voices::learn(&path).and_then(|sample| voices::add(&name, sample));
                         let _ = std::fs::remove_file(&path);
                         notify.send(Event::VoiceLearned(result));
                     });
@@ -693,9 +693,9 @@ impl Transcriber {
                 Event::VoiceRecorded(Err(e)) => self.error = Some(tr!("Aufnahme: {e:#}", "Recording: {e:#}", e = e)),
                 Event::VoiceLearned(result) => {
                     self.learning = false;
-                    match result.and_then(|v| voices::save(&v).map(|()| v)) {
+                    match result {
                         Ok(voice) => {
-                            ui.toast(tr!("Stimme „{}“ gelernt", "Voice “{}” learned", voice.name));
+                            ui.toast(tr!("Stimme „{}“ gelernt ({})", "Voice “{}” learned ({})", voice.name, voice.extent()));
                             self.voice_name.clear();
                             self.voices = voices::load();
                         }
@@ -1568,6 +1568,7 @@ impl Transcriber {
             if !doc.names.is_empty() {
                 let time = doc.speaking_time();
                 let others: Vec<String> = doc.names.clone();
+                let voice_names: Vec<String> = self.voices.iter().map(|v| v.name.clone()).collect();
                 let mut renamed = false;
                 ui.flow().w_fill().px(20).pb(12).gap(14).children(|ui| {
                     for (i, name) in doc.names.iter_mut().enumerate() {
@@ -1593,7 +1594,13 @@ impl Transcriber {
                                         .tooltip(tr!("Stimme speichern oder zusammenführen", "Save voice or merge"))
                                         .response();
                                     ui.dropdown_menu(&more).children(|ui| {
-                                        if ui.menu_item(tr!("Als Stimme speichern", "Save as voice")).icon(IconName::UserPlus).clicked() {
+                                        let learned = voice_names.iter().any(|v| v == name.trim());
+                                        let label = if learned {
+                                            tr!("Zur Stimme „{}“ hinzufügen", "Add to the voice “{}”", name.trim())
+                                        } else {
+                                            tr!("Als Stimme speichern", "Save as voice").to_string()
+                                        };
+                                        if ui.menu_item(label).icon(IconName::UserPlus).clicked() {
                                             save_voice = Some(i);
                                         }
                                         if others.len() > 1 {
@@ -1840,11 +1847,12 @@ impl Transcriber {
         }
         if let Some(speaker) = save_voice {
             let doc = self.doc.as_ref().unwrap();
-            match doc.voice_of(speaker) {
-                Some(voice) if voice.name.is_empty() => self.error = Some(tr!("Bitte dem Sprecher zuerst einen Namen geben.", "Please give the speaker a name first.").into()),
-                Some(voice) => match voices::save(&voice) {
-                    Ok(()) => {
-                        ui.toast(tr!("Stimme „{}“ gespeichert", "Voice “{}” saved", voice.name));
+            let name = doc.names[speaker].trim().to_string();
+            match doc.sample_of(speaker) {
+                Some(_) if name.is_empty() => self.error = Some(tr!("Bitte dem Sprecher zuerst einen Namen geben.", "Please give the speaker a name first.").into()),
+                Some(sample) => match voices::add(&name, sample) {
+                    Ok(voice) => {
+                        ui.toast(tr!("Stimme „{}“ gespeichert: {}", "Voice “{}” saved: {}", voice.name, voice.extent()));
                         self.voices = voices::load();
                     }
                     Err(e) => self.error = Some(tr!("Stimme speichern: {e:#}", "Saving the voice: {e:#}", e = e)),
@@ -2612,6 +2620,7 @@ impl Transcriber {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.icon(IconName::User);
                             ui.text(&voice.name);
+                            ui.text(voice.extent()).muted().text_sm();
                             ui.spacer();
                             if ui.button("").icon(IconName::Trash).ghost().small().tooltip(tr!("Löschen", "Delete")).clicked() {
                                 delete = Some(voice.name.clone());

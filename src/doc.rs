@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::speakers;
 use crate::tr;
 use crate::transcribe::{Segment, clock};
-use crate::voices::Voice;
+use crate::voices::Sample;
 
 /// The transcript on screen.
 #[derive(Serialize, Deserialize, Default)]
@@ -384,11 +384,18 @@ impl Doc {
         others
     }
 
-    /// The mean voice of `speaker`, to be learned under its name.
-    pub fn voice_of(&self, speaker: usize) -> Option<Voice> {
+    /// The mean voice of `speaker` in this transcript, to be learned under its name.
+    pub fn sample_of(&self, speaker: usize) -> Option<Sample> {
         let centroids = speakers::centroids(&self.segments, &self.embeddings, self.names.len());
         let embedding = centroids.into_iter().nth(speaker).flatten()?;
-        Some(Voice { name: self.names[speaker].trim().to_string(), embedding })
+        let seconds = self
+            .segments
+            .iter()
+            .zip(&self.embeddings)
+            .filter(|(s, e)| s.speaker == Some(speaker) && e.is_some())
+            .map(|(s, _)| s.end - s.start)
+            .sum();
+        Some(Sample { source: self.id.clone(), seconds, embedding })
     }
 
     pub fn merge(&mut self, from: usize, into: usize) {
