@@ -185,10 +185,20 @@ pub struct Decode {
 
 /// Decodes any audio or video file to 16 kHz mono f32 with ffmpeg.
 pub fn load_audio(path: &Path) -> Result<Vec<f32>> {
+    decode(path, &["-ac", "1"])
+}
+
+/// One channel of a stereo file (0 left, 1 right) at 16 kHz.
+pub fn load_channel(path: &Path, channel: u8) -> Result<Vec<f32>> {
+    decode(path, &["-af", &format!("pan=mono|c0=c{channel}")])
+}
+
+fn decode(path: &Path, mono: &[&str]) -> Result<Vec<f32>> {
     let output = crate::platform::command(crate::platform::ffmpeg())
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
-        .args(["-f", "f32le", "-ac", "1", "-ar", "16000", "-"])
+        .args(mono)
+        .args(["-f", "f32le", "-ar", "16000", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

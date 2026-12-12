@@ -447,6 +447,8 @@ struct Transcriber {
     system_audio: bool,
     /// An iCalendar address or .ics file; empty for none.
     calendar: String,
+    /// The user's name for their own speaker in online meetings.
+    own_name: String,
     /// Events the details dialog offers to take over, once looked up.
     calendar_choices: Option<std::result::Result<Vec<calendar::Event>, String>>,
     /// Whether the user was told that the computer's sound is missing from this recording.
@@ -481,6 +483,7 @@ impl Default for Transcriber {
         let (saved_dictation, saved_unload) = (saved.dictation.clone(), saved.unload_minutes);
         let saved_system_audio = saved.system_audio;
         let saved_calendar = saved.calendar.clone();
+        let saved_own_name = saved.own_name.clone();
         let engine = Engine::default();
         let unload_after = Arc::new(std::sync::atomic::AtomicU32::new(saved_unload));
         unload_when_idle(engine.clone(), unload_after.clone());
@@ -545,6 +548,7 @@ impl Default for Transcriber {
             unload_after,
             system_audio: saved_system_audio,
             calendar: saved_calendar,
+            own_name: saved_own_name,
             calendar_choices: None,
             system_warned: false,
             dictation: None,
@@ -631,6 +635,7 @@ impl Transcriber {
             unload_minutes: self.unload_minutes,
             system_audio: self.system_audio,
             calendar: self.calendar.clone(),
+            own_name: self.own_name.clone(),
         }
     }
 
@@ -878,7 +883,12 @@ impl Transcriber {
                             if let Some(event) = events.first() {
                                 calendar_into(&mut doc.details, event);
                                 doc.dirty = true;
-                                ui.toast(tr!("Aus dem Kalender: {}", "From the calendar: {}", event.title));
+                                let named = doc.name_invited(&self.voices);
+                                if named.is_empty() {
+                                    ui.toast(tr!("Aus dem Kalender: {}", "From the calendar: {}", event.title));
+                                } else {
+                                    ui.toast(tr!("Aus dem Kalender: {}; erkannt: {}", "From the calendar: {}; recognized: {}", event.title, named.join(", ")));
+                                }
                             }
                         }
                         Err(e) => log::line(format_args!("Kalender: {e:#}")),
@@ -1023,6 +1033,10 @@ impl Transcriber {
 
     fn finish_one(&mut self, ui: &mut Ui<'_>, result: Result<Transcript>) {
         let busy = self.busy.take();
+        let own_name = match self.own_name.trim() {
+            "" => tr!("Ich", "Me").to_string(),
+            name => name.to_string(),
+        };
         let Some(doc) = &mut self.doc else { return };
         match result {
             Ok(transcript) => {
@@ -1030,6 +1044,7 @@ impl Transcriber {
                 doc.embeddings = transcript.embeddings;
                 doc.names = (0..transcript.speakers)
                     .map(|i| match transcript.recognized.get(i) {
+                        _ if transcript.own == Some(i) => own_name.clone(),
                         Some(Some((name, _))) => name.clone(),
                         _ => tr!("Sprecher {}", "Speaker {}", i + 1),
                     })
@@ -1308,6 +1323,11 @@ impl Transcriber {
                             let shown = if self.cloud_dir.is_empty() { tr!("nicht gewählt", "not chosen") } else { self.cloud_dir.as_str() };
                             ui.text(shown).muted().text_sm();
                         });
+                    });
+                ui.field(tr!("Dein Name", "Your name"))
+                    .description(tr!("Bei Online-Meetings mit dem Ton des Rechners erkennt die App deine Stimme am Mikrofon und gibt ihr diesen Namen.", "In online meetings recorded with the computer's sound, the app knows your voice by the microphone and gives it this name."))
+                    .children(|ui| {
+                        ui.text_input(&mut self.own_name).placeholder(tr!("Ich", "Me")).w_fill();
                     });
                 ui.field(tr!("Kalender", "Calendar"))
                     .description(tr!("iCal-Adresse oder .ics-Datei: Der Termin zur Zeit einer Aufnahme gibt ihr Titel, Ort und die Eingeladenen. Google Kalender: Einstellungen → Kalender → „Privatadresse im iCal-Format“. Nur dafür fragt die App diese Adresse ab.", "iCal address or .ics file: the event at the time of a recording gives it a title, place and the people invited. Google Calendar: Settings → your calendar → \"Secret address in iCal format\". The app contacts this address for nothing else."))
@@ -1778,6 +1798,14 @@ impl Transcriber {
                 let time = doc.speaking_time();
                 let others: Vec<String> = doc.names.clone();
                 let voice_names: Vec<String> = self.voices.iter().map(|v| v.name.clone()).collect();
+                // The people invited, not yet given to a speaker, to name one with.
+                let invited: Vec<String> = doc
+                    .details
+                    .attendees
+                    .split(',')
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty() && !others.iter().any(|n| n.trim() == a))
+                    .collect();
                 let mut renamed = false;
                 ui.flow().w_fill().px(20).pb(12).gap(14).children(|ui| {
                     for (i, name) in doc.names.iter_mut().enumerate() {
@@ -1811,6 +1839,16 @@ impl Transcriber {
                                         };
                                         if ui.menu_item(label).icon(IconName::UserPlus).clicked() {
                                             save_voice = Some(i);
+                                        }
+                                        if !invited.is_empty() {
+                                            ui.menu_separator();
+                                            ui.menu_label(tr!("Name aus dem Kalender", "Name from the calendar"));
+                                            for person in &invited {
+                                                if ui.menu_item(person).icon(IconName::User).clicked() {
+                                                    *name = person.clone();
+                                                    renamed = true;
+                                                }
+                                            }
                                         }
                                         if others.len() > 1 {
                                             ui.menu_separator();
@@ -2372,8 +2410,15 @@ impl Transcriber {
         }
         if save {
             if let (Some(doc), Some(details)) = (self.doc.as_mut(), self.details.take()) {
+                let invited_changed = doc.details.attendees != details.attendees;
                 doc.details = details;
                 doc.dirty = true;
+                if invited_changed {
+                    let named = doc.name_invited(&self.voices);
+                    if !named.is_empty() {
+                        ui.toast(tr!("Erkannt: {}", "Recognized: {}", named.join(", ")));
+                    }
+                }
             }
             ui.close_dialog("details");
         } else if cancel || ui.dialog_dismissed("details") {

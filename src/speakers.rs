@@ -102,6 +102,103 @@ pub fn mean_embedding(embeddings: &[Option<Vec<f32>>]) -> Option<Vec<f32>> {
     sum.map(normalized)
 }
 
+/// Where a sentence was heard, in a recording with the microphone and the computer's sound
+/// side by side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side {
+    /// Only on the microphone: the user.
+    Own,
+    /// From the computer: the other side of the call.
+    Other,
+    Unclear,
+}
+
+fn rms(audio: &[f32], start: f32, end: f32) -> f32 {
+    let (a, b) = ((start * 16_000.0) as usize, (end * 16_000.0) as usize);
+    let part = &audio[a.min(audio.len())..b.min(audio.len())];
+    (part.iter().map(|s| s * s).sum::<f32>() / part.len().max(1) as f32).sqrt()
+}
+
+fn median(mut values: Vec<f32>) -> f32 {
+    values.sort_by(f32::total_cmp);
+    values.get(values.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// Each sentence's side, from its loudness on each channel relative to that channel's typical
+/// speech. The computer's channel carries no echo of the room, so near silence there means the
+/// sentence was spoken here.
+fn sides(segments: &[Segment], microphone: &[f32], system: &[f32]) -> Vec<Side> {
+    let mic: Vec<f32> = segments.iter().map(|s| rms(microphone, s.start, s.end)).collect();
+    let sys: Vec<f32> = segments.iter().map(|s| rms(system, s.start, s.end)).collect();
+    // Typical speech on each channel: the median of the louder half.
+    let typical = |v: &[f32]| {
+        let loud = median(v.to_vec());
+        median(v.iter().copied().filter(|&x| x >= loud).collect())
+    };
+    let (mic_typical, sys_typical) = (typical(&mic), typical(&sys));
+    mic.iter()
+        .zip(&sys)
+        .map(|(&m, &s)| {
+            let (m, s) = (m / mic_typical.max(1e-6), s / sys_typical.max(1e-6));
+            if s < 0.15 && m > 0.3 {
+                Side::Own
+            } else if s > 0.4 {
+                Side::Other
+            } else {
+                Side::Unclear
+            }
+        })
+        .collect()
+}
+
+/// Finds the user among the speakers of a recording with the microphone and the computer's sound
+/// side by side: the speaker with most of the sentences heard only on the microphone. Those
+/// sentences go to that speaker, and sentences that clearly came from the computer leave it for
+/// their next most likely speaker. Returns the user's speaker, if the recording tells.
+pub fn own_voice(segments: &mut [Segment], microphone: &[f32], system: &[f32], speakers: usize) -> Option<usize> {
+    if speakers == 0 {
+        return None;
+    }
+    let sides = sides(segments, microphone, system);
+    let mut own_time = vec![0.0f32; speakers];
+    let mut time = vec![0.0f32; speakers];
+    for (s, side) in segments.iter().zip(&sides) {
+        if let Some(sp) = s.speaker.filter(|&sp| sp < speakers) {
+            time[sp] += s.end - s.start;
+            if *side == Side::Own {
+                own_time[sp] += s.end - s.start;
+            }
+        }
+    }
+    let (own, best) = own_time.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    // Ten seconds of speech only on the microphone, mostly from one speaker.
+    if best < 10.0 || best < 0.6 * own_time.iter().sum::<f32>() {
+        return None;
+    }
+    for (s, side) in segments.iter_mut().zip(&sides) {
+        match side {
+            Side::Own if s.speaker != Some(own) => {
+                s.speaker = Some(own);
+                s.probabilities.clear();
+            }
+            Side::Other if s.speaker == Some(own) && speakers > 1 => {
+                let next = s
+                    .probabilities
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != own)
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap_or(if own == 0 { 1 } else { 0 });
+                s.speaker = Some(next);
+                s.probabilities.clear();
+            }
+            _ => {}
+        }
+    }
+    Some(own)
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -269,6 +366,43 @@ pub fn merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Five-second sentences: `own` ones loud on the microphone only, the others loud on the
+    /// computer's channel and faintly on the microphone (the speakers' echo).
+    fn call(pattern: &[(bool, usize)]) -> (Vec<Segment>, Vec<f32>, Vec<f32>) {
+        let (mut mic, mut sys, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, &(own, speaker)) in pattern.iter().enumerate() {
+            let n = 5 * 16_000;
+            let wave = |a: f32| (0..n).map(move |k| a * (k as f32 * 0.05).sin());
+            if own {
+                mic.extend(wave(0.3));
+                sys.extend(wave(0.0));
+            } else {
+                mic.extend(wave(0.05));
+                sys.extend(wave(0.3));
+            }
+            let probabilities = vec![0.5, 0.5];
+            segments.push(Segment { start: i as f32 * 5.0, end: i as f32 * 5.0 + 5.0, speaker: Some(speaker), probabilities, ..Segment::default() });
+        }
+        (segments, mic, sys)
+    }
+
+    #[test]
+    fn finds_the_user_by_the_microphone() {
+        // The user is speaker 1, but one of their sentences went to speaker 0 and one of the
+        // other side's to speaker 1.
+        let (mut segments, mic, sys) = call(&[(true, 1), (false, 0), (true, 1), (true, 0), (false, 1), (true, 1)]);
+        assert_eq!(own_voice(&mut segments, &mic, &sys, 2), Some(1));
+        let speakers: Vec<_> = segments.iter().map(|s| s.speaker.unwrap()).collect();
+        assert_eq!(speakers, [1, 0, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn does_not_guess_without_the_microphone_alone() {
+        // Everything came through the computer: nobody is the user.
+        let (mut segments, mic, sys) = call(&[(false, 0), (false, 1), (false, 0)]);
+        assert_eq!(own_voice(&mut segments, &mic, &sys, 2), None);
+    }
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;

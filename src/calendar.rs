@@ -95,6 +95,14 @@ fn property(line: &str) -> Option<Property> {
     Some(Property { name, params, value: value.to_string() })
 }
 
+/// "Müller, Ben" as "Ben Müller", as directories write names; others as they are.
+fn natural_order(name: &str) -> String {
+    match name.split_once(", ") {
+        Some((last, first)) if !last.contains(',') && !first.contains(',') && !name.contains('@') => format!("{first} {last}"),
+        _ => name.to_string(),
+    }
+}
+
 fn unescape(text: &str) -> String {
     text.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
 }
@@ -190,7 +198,7 @@ fn events(text: &str, from: NaiveDateTime, to: NaiveDateTime) -> Vec<Event> {
                     let mail = p.value.trim_start_matches("mailto:").trim_start_matches("MAILTO:");
                     mail.split('@').next().map(str::to_string)
                 })?;
-                Some(name.trim().to_string()).filter(|n| !n.is_empty())
+                Some(natural_order(name.trim())).filter(|n| !n.is_empty())
             })
             .collect();
         attendees.dedup();
@@ -296,7 +304,7 @@ END:VCALENDAR\r
         let board = &found[0];
         assert_eq!(board.title, "Vorstandssitzung Dezember");
         assert_eq!(board.place, "Vereinsheim, Saal 2");
-        assert_eq!(board.attendees, ["Anna Schmidt", "Müller, Ben", "cara"]);
+        assert_eq!(board.attendees, ["Anna Schmidt", "Ben Müller", "cara"]);
         assert_eq!((board.start, board.end), (berlin("2026-12-11 14:00"), berlin("2026-12-11 15:30")));
         // A recording begun a little early belongs to it too; one hours later does not.
         assert_eq!(around(CALENDAR, berlin("2026-12-11 13:40")).len(), 1);

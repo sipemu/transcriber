@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::speakers;
 use crate::tr;
 use crate::transcribe::{Segment, clock};
-use crate::voices::Sample;
+use crate::voices::{Sample, Voice};
 
 /// The transcript on screen.
 #[derive(Serialize, Deserialize, Default)]
@@ -387,6 +387,47 @@ impl Doc {
         others
     }
 
+    /// Gives speakers still called "Sprecher N" the learned voice of a person invited, if close
+    /// enough: invited people are likely there, so a lower similarity counts. Returns the names
+    /// given.
+    pub fn name_invited(&mut self, voices: &[Voice]) -> Vec<String> {
+        let invited: Vec<String> = self.details.attendees.split(',').map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect();
+        // A voice belongs to an invited person if the names are the same, or the voice is
+        // called by the first name only.
+        let candidates: Vec<Voice> = voices
+            .iter()
+            .filter(|v| {
+                let name = v.name.trim().to_lowercase();
+                invited.iter().any(|a| *a == name || a.starts_with(&format!("{name} ")))
+            })
+            .filter(|v| !self.names.iter().any(|n| n.trim() == v.name.trim()))
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let unnamed = |i: usize, name: &str| {
+            name == format!("Sprecher {}", i + 1) || name == format!("Speaker {}", i + 1)
+        };
+        let centroids: Vec<Option<Vec<f32>>> = speakers::centroids(&self.segments, &self.embeddings, self.names.len())
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| c.filter(|_| unnamed(i, self.names[i].trim())))
+            .collect();
+        let mut given = Vec::new();
+        for (i, found) in crate::voices::recognize_at(&centroids, &candidates, crate::voices::INVITED_SIMILARITY).into_iter().enumerate() {
+            if let Some((v, sim)) = found {
+                self.names[i] = candidates[v].name.clone();
+                if let Some(slot) = self.recognized.get_mut(i) {
+                    *slot = Some((candidates[v].name.clone(), sim));
+                }
+                given.push(candidates[v].name.clone());
+                self.dirty = true;
+            }
+        }
+        given
+    }
+
     /// The mean voice of `speaker` in this transcript, to be learned under its name.
     pub fn sample_of(&self, speaker: usize) -> Option<Sample> {
         let centroids = speakers::centroids(&self.segments, &self.embeddings, self.names.len());
@@ -740,6 +781,24 @@ mod tests {
         assert_eq!(d.segments[0].text, "Hallo Kubernetes.");
         assert_eq!(d.segments[0].words[1].probability, 1.0);
         assert!(d.dirty);
+    }
+
+    #[test]
+    fn names_speakers_after_invited_voices() {
+        let voice = |name: &str, e: Vec<f32>| crate::voices::Voice { name: name.into(), embedding: e, samples: Vec::new() };
+        // Anna is 0.68 alike speaker 1 and not at all speaker 2.
+        let anna = vec![0.68, 0.0, (1.0f32 - 0.68 * 0.68).sqrt()];
+        let mut d = doc();
+        d.names = vec!["Sprecher 1".into(), "Sprecher 2".into()];
+        d.recognized = vec![None, None];
+        d.embeddings = vec![Some(vec![1.0, 0.0, 0.0]), Some(vec![1.0, 0.0, 0.0]), Some(vec![0.0, 1.0, 0.0])];
+        d.details.attendees = "Anna Schmidt, Cara".into();
+        // Anna is invited and 0.68 alike, under the usual 0.72; Ben is closer but not invited.
+        let voices = [voice("Anna", anna), voice("Ben", vec![0.0, 1.0, 0.0])];
+        assert_eq!(d.name_invited(&voices), ["Anna"]);
+        assert_eq!(d.names, ["Anna", "Sprecher 2"]);
+        // Named once, she is not named again.
+        assert!(d.name_invited(&voices).is_empty());
     }
 
     #[test]

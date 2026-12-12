@@ -170,6 +170,11 @@ which asks once for permission. If it cannot be recorded, the microphone still i
 says why. The live text while recording hears only the microphone; the transcript afterwards
 has both.
 
+**You, by your microphone.** Such a recording keeps the microphone on the left channel and
+the computer's sound on the right. A sentence loud on the microphone while the computer was
+silent is yours: the speaker with most of these gets your name (Settings → Your name, else
+"Me"), and the sentences the speaker recognition gave someone else go back to you.
+
 **Details from your calendar.** Put your calendar's iCal address in **Settings → Calendar**:
 in Google Calendar under Settings → your calendar → "Secret address in iCal format"; in Outlook
 a published calendar's ICS link; in Nextcloud the calendar's export link; or the path of an
@@ -177,7 +182,9 @@ a published calendar's ICS link; in Nextcloud the calendar's export link; or the
 within half an hour) gives it its title, place and the people invited, where these are still
 empty. Recurring events, moved occurrences and cancellations are taken into account. With
 several events at once, the pencil next to the title → **From the calendar** lets you choose.
-The invited people appear in the minutes' header.
+The invited people appear in the minutes' header. They are offered as names in the ▾ menu
+next to each speaker, and a learned voice of someone invited is recognized at a lower
+similarity than usual, since that person is likely in the meeting.
 
 ## Better results
 

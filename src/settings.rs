@@ -46,6 +46,8 @@ pub struct Settings {
     pub system_audio: bool,
     /// An iCalendar address or .ics file whose events give a meeting's title, place and people.
     pub calendar: String,
+    /// The user's name, for their own speaker in online meetings; empty for "Ich" / "Me".
+    pub own_name: String,
 }
 
 impl Default for Settings {
@@ -71,6 +73,7 @@ impl Default for Settings {
             unload_minutes: 10,
             system_audio: false,
             calendar: String::new(),
+            own_name: String::new(),
         }
     }
 }

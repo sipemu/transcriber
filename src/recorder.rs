@@ -1,5 +1,7 @@
 //! Microphone capture: records the default input device into a mono WAV file, and optionally
-//! the computer's own sound beside it (the other side of an online meeting), mixed in at the end.
+//! the computer's own sound beside it (the other side of an online meeting). Then the file is
+//! stereo, the microphone on the left and the computer's sound on the right, and tagged so: a
+//! sentence heard only on the left is the user's own.
 //!
 //! The computer's sound comes on Windows and macOS (14.6 and later) from cpal's loopback, an
 //! input stream on the output device, and on Linux from PulseAudio's or PipeWire's monitor of the
@@ -300,9 +302,12 @@ fn capture(device: &cpal::Device, config: cpal::SupportedStreamConfig, path: &Pa
     Ok(())
 }
 
-/// Mixes the computer's sound into the microphone's WAV file, at equal weight and as long as the
-/// longer of the two, and removes the separate file. The microphone's file stays as it was if
-/// ffmpeg fails.
+/// The tag of a recording with the microphone on the left and the computer's sound on the right.
+pub const TWO_CHANNELS: &str = "transcriber: microphone left, computer sound right";
+
+/// Puts the computer's sound beside the microphone in one stereo WAV file, and removes the
+/// separate file. Decoded to mono, as for transcription, the two are mixed. The microphone's
+/// file stays as it was if ffmpeg fails.
 fn mix(microphone: &PathBuf, system: &PathBuf) {
     let mixed = microphone.with_extension("mixed.wav");
     let ok = crate::platform::command(crate::platform::ffmpeg())
@@ -310,7 +315,8 @@ fn mix(microphone: &PathBuf, system: &PathBuf) {
         .arg(microphone)
         .arg("-i")
         .arg(system)
-        .args(["-filter_complex", "amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95", "-ac", "1"])
+        .args(["-filter_complex", "[0:a][1:a]amerge=inputs=2[a]", "-map", "[a]", "-ac", "2"])
+        .args(["-metadata", &format!("comment={TWO_CHANNELS}")])
         .arg(&mixed)
         .status()
         .is_ok_and(|s| s.success());
@@ -322,14 +328,24 @@ fn mix(microphone: &PathBuf, system: &PathBuf) {
     }
 }
 
+/// Whether `path` is a recording with the microphone and the computer's sound side by side. Ogg
+/// keeps the tag with the audio stream rather than the file, so it is read from what ffmpeg
+/// prints about the file.
+pub fn two_channels(path: &std::path::Path) -> bool {
+    let output = crate::platform::command(crate::platform::ffmpeg()).args(["-nostdin", "-hide_banner", "-i"]).arg(path).output();
+    output.is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains(TWO_CHANNELS))
+}
+
 /// Converts the WAV file to Opus, about a tenth of its size, and returns the file to keep.
 /// The WAV file stays if ffmpeg is missing or fails.
 fn compress(wav: PathBuf) -> PathBuf {
     let ogg = wav.with_extension("ogg");
+    let stereo = hound::WavReader::open(&wav).is_ok_and(|r| r.spec().channels == 2);
     let converted = crate::platform::command(crate::platform::ffmpeg())
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&wav)
-        .args(["-c:a", "libopus", "-b:a", "48k"])
+        .args(["-c:a", "libopus", "-b:a", if stereo { "64k" } else { "48k" }])
+        .args(if stereo { vec!["-metadata".to_string(), format!("comment={TWO_CHANNELS}")] } else { Vec::new() })
         .arg(&ogg)
         .status()
         .is_ok_and(|s| s.success());
@@ -395,6 +411,7 @@ mod tests {
         let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         println!("{:.2} s, peak {peak:.3}, {}", audio.len() as f32 / 16_000.0, path.display());
         assert!(!path.with_extension("system.wav").exists());
+        assert!(two_channels(&path), "not tagged as two channels");
         assert!(peak > 0.05, "the tone is missing");
         std::fs::remove_file(path).unwrap();
     }

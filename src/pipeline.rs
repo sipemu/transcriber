@@ -44,6 +44,9 @@ pub struct Transcript {
     pub recognized: Vec<Option<(String, f32)>>,
     /// Why speakers could not be told apart, if they were to be.
     pub speaker_error: Option<String>,
+    /// The user's own speaker, found in a recording with the microphone and the computer's sound
+    /// side by side.
+    pub own: Option<usize>,
 }
 
 pub fn run(
@@ -102,6 +105,7 @@ pub fn run(
     let mut speaker_error = None;
     let mut embeddings = Vec::new();
     let mut recognized = Vec::new();
+    let mut own = None;
     if let Some(handle) = diarization {
         // Compare the voices of the sentences while the speaker clustering still runs.
         send(Update::Stage(tr!("Stimmen werden verglichen…", "Comparing voices…")));
@@ -132,18 +136,28 @@ pub fn run(
                 let fixed = matches!(settings.speakers, Speakers::Count(_));
                 speakers = speakers::refine(&mut segments, &embeddings, fixed);
                 diarize::mark_overlaps(&mut segments, &raw, &turns);
+                if crate::recorder::two_channels(file) {
+                    let channels = crate::transcribe::load_channel(file, 0).and_then(|m| Ok((m, crate::transcribe::load_channel(file, 1)?)));
+                    if let Ok((microphone, system)) = channels {
+                        own = speakers::own_voice(&mut segments, &microphone, &system, speakers);
+                    }
+                }
                 let known = voices::load();
                 let centroids = speakers::centroids(&segments, &embeddings, speakers);
                 recognized = voices::recognize(&centroids, &known)
                     .into_iter()
                     .map(|r| r.map(|(v, sim)| (known[v].name.clone(), sim)))
                     .collect();
+                // The user is known by the microphone, whatever the voices say.
+                if let Some(slot) = own.and_then(|o| recognized.get_mut(o)) {
+                    *slot = None;
+                }
             }
             (Ok(Err(e)), _) | (_, Err(e)) => speaker_error = Some(format!("{e:#}")),
             (Err(_), _) => speaker_error = Some(tr!("Sprechererkennung ist abgestürzt", "Speaker recognition crashed").into()),
         }
     }
-    Ok(Transcript { segments, embeddings, speakers, recognized, speaker_error })
+    Ok(Transcript { segments, embeddings, speakers, recognized, speaker_error, own })
 }
 
 #[cfg(test)]

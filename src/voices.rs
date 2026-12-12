@@ -16,6 +16,9 @@ use crate::tr;
 /// In a meeting of five, 30 s of each person matched the rest of their speech with 0.79 to 0.94
 /// and the other people with at most 0.63; missing a voice beats naming the wrong person.
 pub const MATCH_SIMILARITY: f32 = 0.72;
+/// The same for a voice whose person was invited to the meeting, who is likely there: above the
+/// 0.63 other people reached in that meeting.
+pub const INVITED_SIMILARITY: f32 = 0.66;
 /// Length of the pieces a learning recording is cut into; each gives one embedding.
 const PIECE_SECONDS: f32 = 3.0;
 /// Pieces quieter than this share of the loud pieces' level are pauses and left out. Relative,
@@ -194,13 +197,18 @@ fn rms(samples: &[f32]) -> f32 {
 /// For each speaker, the learned voice it is and how similar they are. Each voice names at
 /// most one speaker, the most similar pairs going first.
 pub fn recognize(centroids: &[Option<Vec<f32>>], voices: &[Voice]) -> Vec<Option<(usize, f32)>> {
+    recognize_at(centroids, voices, MATCH_SIMILARITY)
+}
+
+/// `recognize` with a threshold of its own.
+pub fn recognize_at(centroids: &[Option<Vec<f32>>], voices: &[Voice], threshold: f32) -> Vec<Option<(usize, f32)>> {
     let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
     for (s, c) in centroids.iter().enumerate() {
         let Some(c) = c else { continue };
         for (v, voice) in voices.iter().enumerate() {
             if voice.embedding.len() == c.len() {
                 let sim: f32 = c.iter().zip(&voice.embedding).map(|(a, b)| a * b).sum();
-                if sim >= MATCH_SIMILARITY {
+                if sim >= threshold {
                     pairs.push((s, v, sim));
                 }
             }
