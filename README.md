@@ -26,7 +26,10 @@ voice embeddings).
 - Merge speakers, or move a paragraph to another speaker by hand.
 - Learned voices: record ~30 s of a person, or save a speaker from a transcript; later
   transcripts name that speaker automatically.
-- Export as text, Markdown or SRT subtitles; a recording's transcript is saved beside it.
+- Export as text, Markdown, SRT subtitles, Word or PDF; a recording's transcript is saved beside it.
+  Word and PDF are laid out as minutes: title, a header with date, time, length, place and
+  participants, the minutes from the language model, then the transcript.
+- Put a meeting into a cloud folder: the minutes as Word, the recording and the transcript.
 
 ## Requirements
 
@@ -83,6 +86,35 @@ Everything lives in `~/.local/share/transcriber/`:
 | `stimmen/` | Learned voices, one file each |
 | `transkripte/` | History: each transcript as JSON, with an entry file for the list |
 | `einstellungen.json` | Model, language, speaker mode, terms, silence skipping |
+
+## Cloud folder
+
+The button with the upload arrow puts the open transcript into the cloud folder chosen in the
+settings, one folder per meeting, named by its start and title (`2026-12-11 1400 Vorstand`):
+
+| File | Contents |
+|---|---|
+| `Protokoll.docx` | The minutes: header, minutes from the language model, transcript |
+| `Aufnahme.<ext>` | The recording as it was opened or recorded |
+| `Transkript.md` | The transcript as Markdown |
+| `Transkript.json` | Everything the app knows about the transcript, as in its history |
+
+Putting it there again updates the same folder, even after a rename. The app only writes into a
+folder; a sync program carries it to the cloud. For Google Drive, with
+[rclone](https://rclone.org/drive/):
+
+```sh
+rclone config                                   # a remote "gdrive" of type "drive"
+mkdir -p ~/GoogleDrive/Besprechungen
+rclone mount gdrive:Besprechungen ~/GoogleDrive/Besprechungen --vfs-cache-mode writes --daemon
+```
+
+Then choose `~/GoogleDrive/Besprechungen` as the cloud folder. In Drive, "Mit Google Docs öffnen"
+turns `Protokoll.docx` into a Google Doc. Instead of a mount, `rclone copy --drive-import-formats docx <folder> gdrive:Besprechungen`
+after storing also converts it. Nextcloud and other services work the same way with their client.
+
+The start time comes from the recording; for a file opened from elsewhere, enter it under
+"Name und Details" → "Beginn".
 
 ## How speakers are found
 

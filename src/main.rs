@@ -1,6 +1,7 @@
 //! Desktop app: record from the microphone or open an audio file, transcribe it with Whisper and
 //! tell the speakers apart, all on this computer.
 
+mod cloud;
 mod diarize;
 mod doc;
 mod download;
@@ -254,6 +255,8 @@ enum Event {
     LiveSegment(String, transcribe::Segment),
     /// The decoded audio of the transcript with this id, for playing it.
     AudioLoaded(String, Result<Arc<Vec<f32>>>),
+    /// The transcript with this id was put into this folder of the cloud folder.
+    Stored(String, Result<PathBuf>),
 }
 
 /// Sends events from worker threads and wakes the UI.
@@ -379,6 +382,12 @@ struct Transcriber {
     sounds: bool,
     dictation_hook: String,
     export_unsure: bool,
+    /// The folder kept in step with the cloud; empty if not chosen yet.
+    cloud_dir: String,
+    /// Put the open transcript into the cloud folder once one is chosen.
+    store_when_chosen: bool,
+    /// Whether the open transcript is being put into the cloud folder.
+    storing: bool,
     /// The dictation being spoken.
     dictation: Option<Recording>,
     /// Whether dictated speech is being transcribed.
@@ -404,6 +413,7 @@ impl Default for Transcriber {
             .or_else(|| all.iter().copied().find(Model::is_downloaded))
             .unwrap_or(MODELS[0]);
         let language = LANGUAGES.iter().find(|(code, _)| *code == saved.language).map_or("de", |l| l.0);
+        let saved_cloud = saved.cloud_dir.clone();
         let (saved_llm, saved_key, saved_gpu, saved_sounds, saved_hook, saved_unsure) = (
             saved.llm,
             saved.api_key.clone(),
@@ -455,6 +465,9 @@ impl Default for Transcriber {
             sounds: saved_sounds,
             dictation_hook: saved_hook,
             export_unsure: saved_unsure,
+            cloud_dir: saved_cloud,
+            store_when_chosen: false,
+            storing: false,
             dictation: None,
             dictating: false,
             logged_error: None,
@@ -499,6 +512,7 @@ impl Transcriber {
             sounds: self.sounds,
             dictation_hook: self.dictation_hook.clone(),
             export_unsure: self.export_unsure,
+            cloud_dir: self.cloud_dir.clone(),
         }
     }
 
@@ -766,6 +780,23 @@ impl Transcriber {
                             }
                         }
                         Err(e) => self.error = Some(format!("Abspielen: {e:#}")),
+                    }
+                }
+                Event::Stored(id, result) => {
+                    self.storing = false;
+                    match result {
+                        Ok(folder) => {
+                            ui.toast(format_args!("Abgelegt in {}", folder.display()));
+                            // Remembered, so that the next time updates the same folder.
+                            if let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) {
+                                doc.stored = Some(folder);
+                                doc.dirty = true;
+                            } else if let Ok(mut doc) = doc::load(&id) {
+                                doc.stored = Some(folder);
+                                let _ = doc::save(&doc);
+                            }
+                        }
+                        Err(e) => self.error = Some(format!("Ablegen: {e:#}")),
                     }
                 }
                 Event::Download(fraction) => self.download = Some(fraction),
@@ -1067,6 +1098,17 @@ impl Transcriber {
                             let _ = std::process::Command::new("xdg-open").arg(&folder).spawn();
                         }
                     });
+                ui.field("Cloud-Ordner")
+                    .description("„Ablegen“ legt hier je Besprechung einen Ordner an: Protokoll als Word-Datei, Aufnahme und Transkript. Ein Ordner, den ein Sync-Programm mit der Cloud abgleicht, z. B. rclone mount für Google Drive oder der Nextcloud-Client.")
+                    .children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if ui.button("Wählen…").icon(IconName::FolderOpen).outline().small().clicked() {
+                                ui.show_file_dialog("cloud", FileDialog::open_folder().title("Cloud-Ordner wählen"));
+                            }
+                            let shown = if self.cloud_dir.is_empty() { "nicht gewählt" } else { self.cloud_dir.as_str() };
+                            ui.text(shown).muted().text_sm();
+                        });
+                    });
                 ui.switch(&mut self.sounds, "Ton bei Start und Stopp der Aufnahme");
                 ui.switch(&mut self.export_unsure, "Unsicherheiten im Export markieren")
                     .tooltip("Unsichere Wörter, Sprecher und Überlappungen in Text, Markdown, Word und PDF");
@@ -1205,6 +1247,15 @@ impl Transcriber {
         if let Some(paths) = ui.file_dialog_result("open").map(<[PathBuf]>::to_vec) {
             self.enqueue(ui, paths);
         }
+        if let Some(outcome) = ui.file_dialog_outcome("cloud") {
+            if let cpui::FileDialogOutcome::Chosen([folder, ..]) = outcome {
+                self.cloud_dir = folder.display().to_string();
+                if self.store_when_chosen {
+                    self.store(ui);
+                }
+            }
+            self.store_when_chosen = false;
+        }
 
         if let Some(busy) = &self.busy {
             ui.request_repaint_after(Duration::from_secs(1));
@@ -1296,6 +1347,7 @@ impl Transcriber {
         }
         let mut close = false;
         let mut export = false;
+        let mut store = false;
         let mut copy = false;
         let mut merge: Option<(usize, usize)> = None;
         let mut reassign: Option<(std::ops::Range<usize>, usize)> = None;
@@ -1434,6 +1486,18 @@ impl Transcriber {
                 }
                 copy = ui.button("").icon(IconName::Copy).outline().disabled(empty).tooltip("Kopieren").clicked();
                 export = ui.button("Exportieren…").icon(IconName::Save).outline().disabled(empty).clicked();
+                let into = if self.cloud_dir.is_empty() {
+                    "In der Cloud ablegen (erst den Cloud-Ordner wählen)".to_string()
+                } else {
+                    format!("In der Cloud ablegen: Protokoll, Aufnahme und Transkript nach {}", self.cloud_dir)
+                };
+                store = ui
+                    .button("")
+                    .icon(IconName::Upload)
+                    .outline()
+                    .disabled(empty || !doc.finished || self.storing)
+                    .tooltip(into)
+                    .clicked();
                 close = ui
                     .button("")
                     .icon(IconName::Close)
@@ -1757,9 +1821,32 @@ impl Transcriber {
                 Err(e) => self.error = Some(format!("Speichern: {e}")),
             }
         }
+        if store {
+            if self.cloud_dir.is_empty() {
+                self.store_when_chosen = true;
+                ui.show_file_dialog("cloud", FileDialog::open_folder().title("Cloud-Ordner wählen"));
+            } else {
+                self.store(ui);
+            }
+        }
         if close {
             self.close_doc();
         }
+    }
+
+    /// Puts the open transcript into the cloud folder, in a worker since the folder can be slow.
+    fn store(&mut self, ui: &Ui<'_>) {
+        let Some(doc) = &self.doc else { return };
+        let bundle = match cloud::bundle(doc, self.export_unsure) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                self.error = Some(format!("Ablegen: {e:#}"));
+                return;
+            }
+        };
+        let (notify, id, root) = (self.notify(ui), doc.id.clone(), PathBuf::from(&self.cloud_dir));
+        self.storing = true;
+        std::thread::spawn(move || notify.send(Event::Stored(id, cloud::store(bundle, &root))));
     }
 
     /// Opens the correction of an uncertain word: plays it, and looks for suggestions in the
@@ -1854,6 +1941,12 @@ impl Transcriber {
     fn details_dialog(&mut self, ui: &mut Ui<'_>) {
         let Some(details) = &mut self.details else { return };
         let fallback = self.doc.as_ref().map(|d| doc::Doc { details: doc::Details::default(), source: d.source.clone(), ..doc::Doc::default() }.title()).unwrap_or_default();
+        let began = self
+            .doc
+            .as_ref()
+            .and_then(|d| doc::Doc { details: doc::Details::default(), source: d.source.clone(), ..doc::Doc::default() }.began())
+            .map_or("z. B. 11.12.2026 14:00".into(), |t| t.format(doc::START_FORMAT).to_string());
+        let unreadable = !details.start.trim().is_empty() && details.start().is_none();
         let mut save = false;
         let mut cancel = false;
         ui.dialog("details").title("Name und Details").children(|ui| {
@@ -1861,6 +1954,11 @@ impl Transcriber {
                 ui.field("Name").children(|ui| {
                     ui.text_input(&mut details.title).placeholder(&fallback).w_fill().autofocus();
                 });
+                ui.field("Beginn")
+                    .description("TT.MM.JJJJ HH:MM; bei eigenen Aufnahmen ist er schon bekannt")
+                    .children(|ui| {
+                        ui.text_input(&mut details.start).placeholder(&began).w_fill();
+                    });
                 ui.row().w_fill().gap(10).children(|ui| {
                     ui.field("Ort").children(|ui| {
                         ui.text_input(&mut details.place).placeholder("z. B. Vereinsheim").w_fill();
@@ -1880,7 +1978,7 @@ impl Transcriber {
                     if ui.button("Abbrechen").ghost().clicked() {
                         cancel = true;
                     }
-                    save = ui.button("Speichern").primary().clicked();
+                    save = ui.button("Speichern").primary().disabled(unreadable).clicked();
                 });
             });
         });

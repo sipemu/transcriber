@@ -1,5 +1,6 @@
-//! Word and PDF exports in the layout of minutes: title, date, length, participants with their
-//! share of the talk, the summary if there is one, then the transcript by speaker.
+//! Word and PDF exports in the layout of minutes: title, a table with date, time, length, place
+//! and participants with their share of the talk, the minutes if there are some, then the
+//! transcript by speaker.
 
 use std::path::Path;
 
@@ -12,24 +13,41 @@ use crate::transcribe::clock;
 const FONT_DIRS: [(&str, &str); 2] =
     [("/usr/share/fonts/noto", "NotoSans"), ("/usr/share/fonts/TTF", "DejaVuSans")];
 
-/// The minutes' header lines: date, length and participants.
-fn header(doc: &Doc) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Ok(made) = chrono::NaiveDateTime::parse_from_str(&doc.id, "%Y-%m-%d-%H%M%S") {
-        lines.push(format!("Datum: {}", made.format("%d.%m.%Y %H:%M")));
+/// A line of the minutes the language model wrote in Markdown.
+#[derive(Debug, PartialEq)]
+enum Block {
+    /// "## …" is level 1, "### …" level 2.
+    Heading(usize, String),
+    Bullet(String),
+    Text(String),
+}
+
+/// The minutes as headings, list items and text, without the Markdown marks.
+fn blocks(minutes: &str) -> Vec<Block> {
+    minutes
+        .lines()
+        .map(|l| l.trim().replace("**", ""))
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let hashes = line.chars().take_while(|&c| c == '#').count();
+            if hashes > 0 {
+                Block::Heading(hashes.saturating_sub(1).clamp(1, 2), line[hashes..].trim().to_string())
+            } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                Block::Bullet(item.trim().to_string())
+            } else {
+                Block::Text(line)
+            }
+        })
+        .collect()
+}
+
+/// The minutes, with a heading "Zusammenfassung" in front unless they bring their own.
+fn minutes(doc: &Doc) -> Option<Vec<Block>> {
+    let mut blocks = blocks(doc.summary.as_deref().filter(|s| !s.trim().is_empty())?);
+    if !matches!(blocks.first(), Some(Block::Heading(..))) {
+        blocks.insert(0, Block::Heading(1, "Zusammenfassung".into()));
     }
-    lines.push(format!("Dauer: {}", clock(doc.duration)));
-    lines.extend(doc.details.lines());
-    let stats = doc.statistics();
-    if !stats.is_empty() {
-        let people: Vec<String> = stats
-            .iter()
-            .enumerate()
-            .map(|(i, s)| format!("{} ({:.0} %)", doc.name(i), s.share * 100.0))
-            .collect();
-        lines.push(format!("Teilnehmende: {}", people.join(", ")));
-    }
-    lines
+    Some(blocks)
 }
 
 /// Each paragraph as its time, its speaker if known, and its text.
@@ -41,19 +59,63 @@ fn paragraphs(doc: &Doc) -> Vec<(String, Option<String>, String)> {
 }
 
 pub fn docx(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
-    use docx_rs::{Docx, Paragraph, Run};
-    let heading = |text: &str, size: usize| Paragraph::new().add_run(Run::new().add_text(text).bold().size(size));
-    let mut file = Docx::new().add_paragraph(heading(&doc.title(), 36));
-    for line in header(doc) {
-        file = file.add_paragraph(Paragraph::new().add_run(Run::new().add_text(line).color("555555")));
-    }
-    if let Some(summary) = doc.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-        file = file.add_paragraph(heading("Zusammenfassung", 28));
-        for line in summary.lines().filter(|l| !l.trim().is_empty()) {
-            file = file.add_paragraph(Paragraph::new().add_run(Run::new().add_text(line.trim())));
+    std::fs::write(path, docx_bytes(doc, marked)?).context("Word-Datei konnte nicht geschrieben werden")
+}
+
+/// The Word file. Title, headings and the list use Word's own styles, so that Google Docs and
+/// Word show them as such, with an outline.
+pub fn docx_bytes(doc: &Doc, marked: bool) -> Result<Vec<u8>> {
+    use docx_rs::*;
+    // docx-rs defines numbering 1 itself, as numbers.
+    const BULLETS: usize = 2;
+    let style = |id: &str, name: &str, size: usize, level: usize| {
+        Style::new(id, StyleType::Paragraph).name(name).bold().size(size).outline_lvl(level)
+    };
+    let bullets = AbstractNumbering::new(BULLETS).add_level(
+        Level::new(0, Start::new(1), NumberFormat::new("bullet"), LevelText::new("•"), LevelJc::new("left"))
+            .indent(Some(360), Some(SpecialIndentType::Hanging(360)), None, None),
+    );
+    let mut file = Docx::new()
+        .add_style(Style::new("Title", StyleType::Paragraph).name("Title").bold().size(40))
+        .add_style(style("Heading1", "heading 1", 30, 0))
+        .add_style(style("Heading2", "heading 2", 25, 1))
+        .add_abstract_numbering(bullets)
+        .add_numbering(Numbering::new(BULLETS, BULLETS))
+        .add_paragraph(Paragraph::new().style("Title").add_run(Run::new().add_text(doc.title())));
+    let heading = |level: usize, text: &str| {
+        Paragraph::new().style(&format!("Heading{level}")).add_run(Run::new().add_text(text))
+    };
+
+    // The header as a table without lines: label on the left, value on the right.
+    let cell = |run: Run, width: usize| {
+        TableCell::new().width(width, WidthType::Dxa).add_paragraph(Paragraph::new().add_run(run))
+    };
+    let rows: Vec<TableRow> = doc
+        .header()
+        .into_iter()
+        .map(|(label, value)| {
+            let mut text = cell(Run::new(), 7000);
+            for (i, line) in value.lines().enumerate() {
+                let run = Run::new().add_text(line);
+                text = if i == 0 { cell(run, 7000) } else { text.add_paragraph(Paragraph::new().add_run(run)) };
+            }
+            TableRow::new(vec![cell(Run::new().add_text(label).bold().color("555555"), 2000), text])
+        })
+        .collect();
+    file = file.add_table(Table::new(rows).set_grid(vec![2000, 7000]).set_borders(TableBorders::with_empty()));
+
+    if let Some(minutes) = minutes(doc) {
+        for block in minutes {
+            file = file.add_paragraph(match block {
+                Block::Heading(level, text) => heading(level, &text),
+                Block::Bullet(text) => Paragraph::new()
+                    .numbering(NumberingId::new(BULLETS), IndentLevel::new(0))
+                    .add_run(Run::new().add_text(text)),
+                Block::Text(text) => Paragraph::new().add_run(Run::new().add_text(text)),
+            });
         }
     }
-    file = file.add_paragraph(heading("Transkript", 28));
+    file = file.add_paragraph(heading(1, "Transkript"));
     if marked {
         let note = Run::new().add_text("Gelb hinterlegt: nicht sicher erkannte Wörter.").italic().color("777777");
         file = file.add_paragraph(Paragraph::new().add_run(note));
@@ -80,9 +142,9 @@ pub fn docx(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
         }
         file = file.add_paragraph(head).add_paragraph(body);
     }
-    let out = std::fs::File::create(path)?;
-    file.build().pack(out).context("Word-Datei konnte nicht geschrieben werden")?;
-    Ok(())
+    let mut out = std::io::Cursor::new(Vec::new());
+    file.build().pack(&mut out).context("Word-Datei konnte nicht erstellt werden")?;
+    Ok(out.into_inner())
 }
 
 pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
@@ -103,15 +165,27 @@ pub fn pdf(doc: &Doc, path: &Path, marked: bool) -> Result<()> {
     let grey = style::Style::new().with_color(style::Color::Rgb(100, 100, 100));
     pdf.push(elements::Paragraph::new(doc.title()).styled(style::Style::new().bold().with_font_size(18)));
     pdf.push(elements::Break::new(0.5));
-    for line in header(doc) {
-        pdf.push(elements::Paragraph::new(line).styled(grey.with_font_size(10)));
+    for (label, value) in doc.header() {
+        let line = elements::Paragraph::default()
+            .styled_string(format!("{label}: "), grey.bold().with_font_size(10))
+            .styled_string(value.replace('\n', " · "), style::Style::new().with_font_size(10));
+        pdf.push(line);
     }
     let section = |title: &str| elements::Paragraph::new(title).styled(style::Style::new().bold().with_font_size(13));
-    if let Some(summary) = doc.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-        pdf.push(elements::Break::new(1.0));
-        pdf.push(section("Zusammenfassung"));
-        for line in summary.lines().filter(|l| !l.trim().is_empty()) {
-            pdf.push(elements::Paragraph::new(line.trim()));
+    if let Some(minutes) = minutes(doc) {
+        for block in minutes {
+            match block {
+                Block::Heading(1, text) => {
+                    pdf.push(elements::Break::new(1.0));
+                    pdf.push(section(&text));
+                }
+                Block::Heading(_, text) => {
+                    pdf.push(elements::Break::new(0.4));
+                    pdf.push(elements::Paragraph::new(text).styled(style::Style::new().bold().with_font_size(11)));
+                }
+                Block::Bullet(text) => pdf.push(elements::Paragraph::new(format!("•  {text}")).padded((0, 0, 0, 4))),
+                Block::Text(text) => pdf.push(elements::Paragraph::new(text)),
+            }
         }
     }
     pdf.push(elements::Break::new(1.0));
@@ -161,10 +235,30 @@ mod tests {
                 Segment { start: 3.0, end: 6.0, text: "Gut, ich übernehme Punkt eins.".into(), speaker: Some(1), ..Segment::default() },
             ],
             names: vec!["Anna".into(), "Ben".into()],
-            summary: Some("Punkt eins übernimmt Ben.".into()),
+            summary: Some("## Zusammenfassung\nPunkt eins übernimmt Ben.\n## Wer macht was\n- **Ben**: Punkt eins".into()),
+            details: crate::doc::Details { start: "11.12.2026 14:00".into(), place: "Vereinsheim".into(), ..Default::default() },
             finished: true,
             ..Doc::default()
         }
+    }
+
+    /// A Word file as read back by docx-rs, as JSON.
+    fn docx_json(path: &Path) -> String {
+        docx_rs::read_docx(&std::fs::read(path).unwrap()).unwrap().json()
+    }
+
+    #[test]
+    fn reads_the_minutes_markdown() {
+        let text = "## Themen\n### Budget\n- **Anna**: dafür [00:12]\nEin Satz.";
+        assert_eq!(
+            blocks(text),
+            [
+                Block::Heading(1, "Themen".into()),
+                Block::Heading(2, "Budget".into()),
+                Block::Bullet("Anna: dafür [00:12]".into()),
+                Block::Text("Ein Satz.".into()),
+            ]
+        );
     }
 
     #[test]
@@ -175,6 +269,10 @@ mod tests {
         pdf(&doc(), &pdf_path, true).unwrap();
         assert!(std::fs::read(&word).unwrap().starts_with(b"PK"));
         assert!(std::fs::read(&pdf_path).unwrap().starts_with(b"%PDF"));
+        let json = docx_json(&word);
+        assert!(json.contains("Teilnehmende") && json.contains("Anna (") && json.contains("Vereinsheim"));
+        assert!(json.contains("14:00 – 14:00 Uhr"));
+        assert!(json.contains("Heading1") && !json.contains("##"));
         if std::env::var("TRANSCRIBER_KEEP").is_err() {
             let _ = (std::fs::remove_file(word), std::fs::remove_file(pdf_path));
         }

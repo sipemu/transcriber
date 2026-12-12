@@ -32,6 +32,8 @@ pub struct Doc {
     pub details: Details,
     /// The paragraphs in another language, if asked for.
     pub translation: Option<Translation>,
+    /// The folder the transcript was last put into in the cloud folder, to update it there.
+    pub stored: Option<PathBuf>,
     pub finished: bool,
     /// The decoded audio, loaded when the transcript is finished or opened.
     #[serde(skip)]
@@ -74,6 +76,8 @@ pub struct SpeakerStats {
 pub struct Details {
     /// Replaces the name made from the file.
     pub title: String,
+    /// When it began, as "11.12.2026 14:00"; replaces the time of a recording.
+    pub start: String,
     pub place: String,
     /// What it was, such as "Abteilungssitzung".
     pub occasion: String,
@@ -82,14 +86,13 @@ pub struct Details {
     pub notes: String,
 }
 
+/// How a start is written in the details.
+pub const START_FORMAT: &str = "%d.%m.%Y %H:%M";
+
 impl Details {
-    /// The filled-in fields as "label: value" lines, for exports.
-    pub fn lines(&self) -> Vec<String> {
-        [("Ort", &self.place), ("Anlass", &self.occasion), ("Schlagwörter", &self.tags), ("Notizen", &self.notes)]
-            .into_iter()
-            .filter(|(_, v)| !v.trim().is_empty())
-            .map(|(k, v)| format!("{k}: {}", v.trim()))
-            .collect()
+    /// The start entered by the user, if it can be read.
+    pub fn start(&self) -> Option<chrono::NaiveDateTime> {
+        chrono::NaiveDateTime::parse_from_str(self.start.trim(), START_FORMAT).ok()
     }
 }
 
@@ -128,6 +131,40 @@ impl Doc {
             "" => title_of(&self.source),
             title => title.to_string(),
         }
+    }
+
+    /// When the conversation began: the start entered by the user, else the time of the app's
+    /// own recording. A file opened from elsewhere has none until it is entered.
+    pub fn began(&self) -> Option<chrono::NaiveDateTime> {
+        self.details.start().or_else(|| {
+            let stem = self.source.file_stem()?.to_string_lossy().into_owned();
+            chrono::NaiveDateTime::parse_from_str(stem.strip_prefix("aufnahme-")?, "%Y-%m-%d-%H%M%S").ok()
+        })
+    }
+
+    /// The minutes' header as label and value: date, time, length, place, occasion,
+    /// participants with their share of the talk, keywords and notes; empty ones left out.
+    pub fn header(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if let Some(began) = self.began() {
+            let ended = began + chrono::Duration::seconds(self.duration.round() as i64);
+            rows.push(("Datum", began.format("%d.%m.%Y").to_string()));
+            rows.push(("Uhrzeit", format!("{} – {} Uhr", began.format("%H:%M"), ended.format("%H:%M"))));
+        }
+        rows.push(("Dauer", clock(self.duration)));
+        rows.push(("Ort", self.details.place.trim().to_string()));
+        rows.push(("Anlass", self.details.occasion.trim().to_string()));
+        let people: Vec<String> = self
+            .statistics()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{} ({:.0} %)", self.name(i), s.share * 100.0))
+            .collect();
+        rows.push(("Teilnehmende", people.join(", ")));
+        rows.push(("Schlagwörter", self.details.tags.trim().to_string()));
+        rows.push(("Notizen", self.details.notes.trim().to_string()));
+        rows.retain(|(_, v)| !v.is_empty());
+        rows
     }
 
     /// The word being spoken at `time` in the paragraph, the last one that started, as the
@@ -425,8 +462,8 @@ impl Doc {
         let markdown = extension == "md";
         if markdown {
             let _ = writeln!(out, "# {}\n", self.title());
-            for line in self.details.lines() {
-                let _ = writeln!(out, "{line}  ");
+            for (label, value) in self.header() {
+                let _ = writeln!(out, "{label}: {value}  ");
             }
             let _ = writeln!(out, "\n_==Markiert==: Wörter, die Whisper nicht sicher erkannt hat._\n");
         } else {
@@ -477,8 +514,8 @@ impl Doc {
             }
             "md" => {
                 let _ = writeln!(out, "# {}\n", self.title());
-                for line in self.details.lines() {
-                    let _ = writeln!(out, "{line}  ");
+                for (label, value) in self.header() {
+                    let _ = writeln!(out, "{label}: {value}  ");
                 }
                 out.push('\n');
                 for p in self.paragraphs() {
@@ -687,7 +724,7 @@ mod tests {
         d.details.title = "Abteilungssitzung Dezember".into();
         d.details.place = "Vereinsheim".into();
         assert_eq!(d.title(), "Abteilungssitzung Dezember");
-        assert_eq!(d.details.lines(), ["Ort: Vereinsheim"]);
+        assert!(d.header().contains(&("Ort", "Vereinsheim".into())));
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub struct Settings {
     pub export_unsure: bool,
     /// A shell command that rewrites dictated text (text on its input, result on its output).
     pub dictation_hook: String,
+    /// The folder kept in step with the cloud, where "Ablegen" puts a meeting; empty if unset.
+    pub cloud_dir: String,
 }
 
 impl Default for Settings {
@@ -53,6 +55,7 @@ impl Default for Settings {
             sounds: true,
             dictation_hook: String::new(),
             export_unsure: true,
+            cloud_dir: String::new(),
         }
     }
 }
