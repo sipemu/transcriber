@@ -420,6 +420,23 @@ prior from the people invited), and smoothing the assignment over time with an H
 estimated chance of the same speaker in the next sentence (0.82) gave 79.4 % again; 0.9 gave
 82.1 %, but that value was picked on these six meetings and the gain came mostly from one.
 
+**Dev and test.** `eval/ami_meetings.py <parquet> <dir> <prefix>` builds 18 development
+meetings (AMI validation) and 16 test meetings (AMI test); methods are tuned on the first and
+judged once on the second. `TRANSCRIBER_EMBEDDING_MODEL` (a file in the speaker models' folder)
+and `TRANSCRIBER_MERGE` try another voice model and merge threshold; `eval/embedding_quality.py`
+and `eval/speaker_cluster_experiment.py` compare them on exported sentences. December 2026:
+
+| On the 16 test meetings | DER | Count right | Time |
+|---|---|---|---|
+| CAM++ (the app's model), merge 0.70 | 41.6 % | 4 of 16 | 784 s |
+| WeSpeaker ResNet34-LM, merge 0.70 | 40.1 % | 4 of 16 | 1480 s |
+| Spectral clustering instead of sherpa-onnx's clusters (CAM++) | worse: 76.3 % against 81.6 % of speech right | | |
+
+WeSpeaker was better in 10 of 16 meetings and unchanged on VoxPopuli (12.1 %), at twice the
+time; on the development meetings it did best with merge 0.60 (13 of 18 counts right), not yet
+checked on the test meetings. Spectral clustering had looked better on the development
+meetings (83.2 % against 80.4 %) and did not hold up.
+
 ### How speakers are found
 
 1. Silero VAD cuts out the pauses; Whisper transcribes the speech into sentences with word

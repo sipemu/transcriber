@@ -16,6 +16,7 @@ RATE = 16_000
 MINUTES = 15
 
 parquet, out = sys.argv[1], sys.argv[2]
+prefix = sys.argv[3] if len(sys.argv) > 3 else "ami"
 for i, row in enumerate(pq.read_table(parquet).to_pylist()):
     audio, rate = sf.read(io.BytesIO(row["audio"]["bytes"]), dtype="float32")
     if audio.ndim > 1:
@@ -30,7 +31,7 @@ for i, row in enumerate(pq.read_table(parquet).to_pylist()):
         if s < end
     ]
     reference.sort(key=lambda u: u["start"])
-    name = f"{out}/ami-{i}"
+    name = f"{out}/{prefix}-{i}"
     sf.write(name + ".wav", audio, RATE)
     with open(name + ".json", "w") as f:
         json.dump(reference, f, indent=1)

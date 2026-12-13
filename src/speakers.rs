@@ -245,7 +245,9 @@ fn softmax(similarities: &[f32], seconds: f32) -> Vec<f32> {
 /// segment the most similar speaker and its probabilities. With `fixed`, the number of speakers
 /// was chosen by the user and is kept. Returns the number of speakers.
 pub fn refine(segments: &mut [Segment], embeddings: &[Option<Vec<f32>>], fixed: bool) -> usize {
-    refine_with(segments, embeddings, fixed, MERGE_SIMILARITY, MIN_SPEAKER_SHARE)
+    // For tuning another embedding model in the benchmark.
+    let merge = std::env::var("TRANSCRIBER_MERGE").ok().and_then(|m| m.parse().ok()).unwrap_or(MERGE_SIMILARITY);
+    refine_with(segments, embeddings, fixed, merge, MIN_SPEAKER_SHARE)
 }
 
 fn refine_with(

@@ -49,7 +49,11 @@ fn segmentation_model() -> PathBuf {
 }
 
 pub fn embedding_model() -> PathBuf {
-    models_dir().join(EMBEDDING_FILE)
+    // For trying other models in the benchmark: a file name in the speaker models' folder.
+    match std::env::var("TRANSCRIBER_EMBEDDING_MODEL") {
+        Ok(file) => models_dir().join(file),
+        Err(_) => models_dir().join(EMBEDDING_FILE),
+    }
 }
 
 /// Downloads the two models (about 35 MB) unless they are present.
