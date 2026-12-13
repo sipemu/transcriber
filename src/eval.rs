@@ -143,6 +143,46 @@ mod tests {
         assert_eq!(der(&reference, &[]), 1.0);
     }
 
+    /// Writes each conversation's sentences to `TRANSCRIBER_EMBEDDINGS/<name>.json`: time,
+    /// the pipeline's speaker, the true speaker and the voice embedding, for trying speaker
+    /// models outside the app. Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn export_embeddings() {
+        use crate::pipeline::{Settings, Speakers, run};
+        use crate::transcribe::{Decode, Engine, MODELS};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::var("TRANSCRIBER_BENCH").expect("TRANSCRIBER_BENCH");
+        let out = std::path::PathBuf::from(std::env::var("TRANSCRIBER_EMBEDDINGS").expect("TRANSCRIBER_EMBEDDINGS"));
+        std::fs::create_dir_all(&out).unwrap();
+        let model = *MODELS.iter().find(|m| m.file == "ggml-large-v3-turbo-q5_0.bin").unwrap();
+        let engine = Engine::default();
+        for wav in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")) {
+            let reference = reference(&wav).unwrap();
+            let decode = Decode { language: Some("de"), skip_silence: true, ..Decode::default() };
+            let t = run(&wav, Settings { model, decode, speakers: Speakers::Auto }, &engine, &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+            let rows: Vec<serde_json::Value> = t
+                .segments
+                .iter()
+                .zip(&t.embeddings)
+                .map(|(s, e)| {
+                    let truth = reference
+                        .iter()
+                        .map(|u| (u.end.min(s.end) - u.start.max(s.start), u.speaker.clone()))
+                        .filter(|(o, _)| *o > 0.0)
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, sp)| sp);
+                    serde_json::json!({"start": s.start, "end": s.end, "pipeline": s.speaker, "truth": truth, "embedding": e})
+                })
+                .collect();
+            let name = wav.file_stem().unwrap().to_string_lossy().to_string();
+            std::fs::write(out.join(format!("{name}.json")), serde_json::to_vec(&rows).unwrap()).unwrap();
+            println!("{name}: {} sentences, {} speakers found", rows.len(), t.speakers);
+        }
+    }
+
     /// Writes `TRANSCRIBER_PAIRS` (CSV) for calibrating the voice similarity with credentia:
     /// the pipeline's sentences of every conversation in `TRANSCRIBER_BENCH`, each given its true
     /// speaker by overlap with the reference. Rows of kind `assign` compare a sentence with each
