@@ -20,11 +20,18 @@ const MIN_EMBEDDING_SECONDS: f32 = 1.0;
 /// AMI meetings with four, single room microphone): this pair found the right count in four
 /// and was one off in the other three; 0.72 with 1 % was right in one. Checked on six German
 /// conversations of two to six speakers built from VoxPopuli (`eval/voxpopuli_meetings.py`):
-/// right in five, one off with six speakers; no other setting did better on all thirteen.
+/// right in five, one off with six speakers; no other setting did better on all thirteen. In
+/// the benchmark's sentences, halves of one speaker were 0.93 to 0.99 alike and different
+/// speakers at most 0.66, so 0.70 lies in the gap, near its lower end.
 pub const MERGE_SIMILARITY: f32 = 0.70;
 const MIN_SPEAKER_SHARE: f32 = 0.02;
-/// Softmax temperature turning cosine similarities into probabilities.
-const TEMPERATURE: f32 = 0.05;
+/// How sharply the similarities to the speakers decide a sentence's probabilities: the slope
+/// of a logistic regression "same speaker ~ similarity + similarity × ln(seconds)" fitted with
+/// credentia on the benchmark's sentences (2 453 pairs from 605 sentences, December 2026):
+/// 27.34 (q05–q95 24.44–30.23) and −3.93 (−4.80 to −3.07) per ln second. Longer sentences need
+/// more similarity; the intercept cancels in the softmax over speakers.
+const SLOPE: f32 = 27.34;
+const SLOPE_PER_LN_SECOND: f32 = -3.93;
 /// Assignments less probable than this are marked as uncertain.
 pub const UNCERTAIN_BELOW: f32 = 0.8;
 
@@ -225,9 +232,11 @@ fn similarities(embedding: &[f32], centroids: &[Option<Vec<f32>>]) -> Vec<f32> {
     centroids.iter().map(|c| c.as_deref().map_or(-1.0, |c| dot(embedding, c))).collect()
 }
 
-fn softmax(similarities: &[f32]) -> Vec<f32> {
+/// A sentence's probability per speaker from its similarities, for a sentence `seconds` long.
+fn softmax(similarities: &[f32], seconds: f32) -> Vec<f32> {
+    let slope = (SLOPE + SLOPE_PER_LN_SECOND * seconds.max(0.5).ln()).max(1.0);
     let max = similarities.iter().copied().fold(f32::MIN, f32::max);
-    let exp: Vec<f32> = similarities.iter().map(|s| ((s - max) / TEMPERATURE).exp()).collect();
+    let exp: Vec<f32> = similarities.iter().map(|s| ((s - max) * slope).exp()).collect();
     let sum: f32 = exp.iter().sum();
     exp.iter().map(|e| e / sum).collect()
 }
@@ -365,7 +374,7 @@ pub fn score(segments: &mut [Segment], embeddings: &[Option<Vec<f32>>], speakers
     let c = centroids(segments, embeddings, speakers);
     for (s, e) in segments.iter_mut().zip(embeddings) {
         s.probabilities = match e {
-            Some(e) if speakers > 1 => softmax(&similarities(e, &c)),
+            Some(e) if speakers > 1 => softmax(&similarities(e, &c), s.end - s.start),
             _ => Vec::new(),
         };
     }

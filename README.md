@@ -405,6 +405,12 @@ With large-v3-turbo (q5) on an RTX 4060, December 2026:
 | Fixed, sherpa-onnx clustering to the count (before) | 14.6 % | 21.9 % | 3 of 6 | 473 s |
 | Fixed, automatic then merged to the count (now) | 14.6 % | 14.2 % | 6 of 6 | 360 s |
 
+The test `export_pairs` writes the benchmark's sentences as pairs of voice similarity and
+whether two voices are the same person (`TRANSCRIBER_PAIRS=pairs.csv`). A logistic regression
+on them gives the speaker probabilities their sharpness: `same ~ 1 + sim + sim:log_seconds`
+(fitted with credentia), which beat similarity alone clearly by leave-one-out cross-validation
+and halved the gap between stated and actual certainty.
+
 ### How speakers are found
 
 1. Silero VAD cuts out the pauses; Whisper transcribes the speech into sentences with word

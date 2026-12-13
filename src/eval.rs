@@ -143,6 +143,80 @@ mod tests {
         assert_eq!(der(&reference, &[]), 1.0);
     }
 
+    /// Writes `TRANSCRIBER_PAIRS` (CSV) for calibrating the voice similarity with credentia:
+    /// the pipeline's sentences of every conversation in `TRANSCRIBER_BENCH`, each given its true
+    /// speaker by overlap with the reference. Rows of kind `assign` compare a sentence with each
+    /// speaker's mean voice without it; rows of kind `merge` compare half of a speaker's sentences
+    /// with half of each speaker's. Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn export_pairs() {
+        use crate::pipeline::{Settings, Speakers, run};
+        use crate::speakers::centroids;
+        use crate::transcribe::{Decode, Engine, MODELS};
+        use std::fmt::Write as _;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::var("TRANSCRIBER_BENCH").expect("TRANSCRIBER_BENCH");
+        let model = *MODELS.iter().find(|m| m.file == "ggml-large-v3-turbo-q5_0.bin").unwrap();
+        let engine = Engine::default();
+        let mut csv = String::from("conversation,kind,sim,same,seconds\n");
+        let mut wavs: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+        wavs.sort();
+        for wav in &wavs {
+            let name = wav.file_stem().unwrap().to_string_lossy().to_string();
+            let reference = reference(wav).unwrap();
+            let decode = Decode { language: Some("de"), skip_silence: true, ..Decode::default() };
+            let t = run(wav, Settings { model, decode, speakers: Speakers::Auto }, &engine, &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+            // The true speaker of each sentence: the reference's with the most overlap.
+            let mut names: Vec<&str> = Vec::new();
+            let mut segments = t.segments.clone();
+            for s in segments.iter_mut() {
+                let best = reference
+                    .iter()
+                    .map(|u| (u.end.min(s.end) - u.start.max(s.start), u.speaker.as_str()))
+                    .filter(|(o, _)| *o > 0.0)
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                s.speaker = best.map(|(_, sp)| names.iter().position(|n| *n == sp).unwrap_or_else(|| {
+                    names.push(sp);
+                    names.len() - 1
+                }));
+            }
+            let n = names.len();
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+            for (i, (s, e)) in segments.iter().zip(&t.embeddings).enumerate() {
+                let (Some(e), Some(own)) = (e, s.speaker) else { continue };
+                let mut without = segments.clone();
+                without[i].speaker = None;
+                for (k, c) in centroids(&without, &t.embeddings, n).iter().enumerate() {
+                    if let Some(c) = c {
+                        let _ = writeln!(csv, "{name},assign,{:.4},{},{:.2}", dot(e, c), u8::from(k == own), s.end - s.start);
+                    }
+                }
+            }
+            // Halves: alternate sentences of each speaker.
+            let mut half = segments.clone();
+            let mut count = vec![0usize; n];
+            for s in half.iter_mut() {
+                if let Some(sp) = s.speaker {
+                    s.speaker = Some(2 * sp + count[sp] % 2);
+                    count[sp] += 1;
+                }
+            }
+            let c = centroids(&half, &t.embeddings, 2 * n);
+            for a in 0..2 * n {
+                for b in a + 1..2 * n {
+                    if let (Some(ca), Some(cb)) = (&c[a], &c[b]) {
+                        let _ = writeln!(csv, "{name},merge,{:.4},{},0", dot(ca, cb), u8::from(a / 2 == b / 2));
+                    }
+                }
+            }
+            println!("{name}: {} sentences, {n} speakers", segments.len());
+        }
+        std::fs::write(std::env::var("TRANSCRIBER_PAIRS").expect("TRANSCRIBER_PAIRS"), csv).unwrap();
+    }
+
     /// Runs the pipeline on every conversation in `TRANSCRIBER_BENCH` and prints a table; run
     /// with `--ignored`.
     #[test]
