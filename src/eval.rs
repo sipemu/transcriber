@@ -109,6 +109,14 @@ fn best_matching(shared: &[Vec<usize>]) -> usize {
     go(shared, 0, &mut vec![false; columns])
 }
 
+/// The language of the conversations, `TRANSCRIBER_LANGUAGE` (German by default).
+pub fn language() -> &'static str {
+    match std::env::var("TRANSCRIBER_LANGUAGE").as_deref() {
+        Ok("en") => "en",
+        _ => "de",
+    }
+}
+
 /// Reads a conversation's reference.
 pub fn reference(wav: &Path) -> anyhow::Result<Vec<Utterance>> {
     Ok(serde_json::from_slice(&std::fs::read(wav.with_extension("json"))?)?)
@@ -161,7 +169,7 @@ mod tests {
         let engine = Engine::default();
         for wav in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")) {
             let reference = reference(&wav).unwrap();
-            let decode = Decode { language: Some("de"), skip_silence: true, ..Decode::default() };
+            let decode = Decode { language: Some(language()), skip_silence: true, ..Decode::default() };
             let t = run(&wav, Settings { model, decode, speakers: Speakers::Auto }, &engine, &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
             let rows: Vec<serde_json::Value> = t
                 .segments
@@ -207,7 +215,7 @@ mod tests {
         for wav in &wavs {
             let name = wav.file_stem().unwrap().to_string_lossy().to_string();
             let reference = reference(wav).unwrap();
-            let decode = Decode { language: Some("de"), skip_silence: true, ..Decode::default() };
+            let decode = Decode { language: Some(language()), skip_silence: true, ..Decode::default() };
             let t = run(wav, Settings { model, decode, speakers: Speakers::Auto }, &engine, &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
             // The true speaker of each sentence: the reference's with the most overlap.
             let mut names: Vec<&str> = Vec::new();
@@ -279,12 +287,12 @@ mod tests {
             model.file,
             if fixed { "fixed" } else { "automatic" }
         );
-        let (mut total_wer, mut total_der, mut right, mut seconds_all) = (0.0, 0.0, 0, 0.0);
+        let (mut total_wer, mut with_text, mut total_der, mut right, mut seconds_all) = (0.0, 0, 0.0, 0, 0.0);
         for wav in &wavs {
             let reference = reference(wav).unwrap();
             let truth = reference.iter().map(|u| u.speaker.as_str()).collect::<std::collections::BTreeSet<_>>().len();
             let speakers = if fixed { Speakers::Count(truth as u32) } else { Speakers::Auto };
-            let decode = Decode { language: Some("de"), skip_silence: true, ..Decode::default() };
+            let decode = Decode { language: Some(language()), skip_silence: true, ..Decode::default() };
             let started = std::time::Instant::now();
             let transcript = run(wav, Settings { model, decode, speakers }, &engine, &Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
             let seconds = started.elapsed().as_secs_f32();
@@ -292,23 +300,27 @@ mod tests {
             let heard: String = transcript.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
             let (w, d) = (wer(&said, &heard), der(&reference, &transcript.segments));
             let minutes = reference.last().map_or(0.0, |u| u.end) / 60.0;
-            total_wer += w;
+            if !said.trim().is_empty() {
+                total_wer += w;
+                with_text += 1;
+            }
             total_der += d;
             right += usize::from(transcript.speakers == truth);
             seconds_all += seconds;
             let name = wav.file_stem().unwrap().to_string_lossy();
+            // A reference without words (AMI's) has no word error rate.
+            let w_text = if said.trim().is_empty() { "–".to_string() } else { format!("{:.1} %", w * 100.0) };
             table += &format!(
-                "| {name} | {minutes:.1} | {:.1} % | {:.1} % | {} ({truth}) | {seconds:.0} |\n",
-                w * 100.0,
+                "| {name} | {minutes:.1} | {w_text} | {:.1} % | {} ({truth}) | {seconds:.0} |\n",
                 d * 100.0,
                 transcript.speakers
             );
             println!("{name}: WER {:.1} %, DER {:.1} %, {} of {truth} speakers, {seconds:.0} s", w * 100.0, d * 100.0, transcript.speakers);
         }
         let n = wavs.len().max(1) as f32;
+        let mean_wer = if with_text == 0 { "–".to_string() } else { format!("**{:.1} %**", total_wer / with_text as f32 * 100.0) };
         table += &format!(
-            "| **Mean** | | **{:.1} %** | **{:.1} %** | {right} of {} right | {seconds_all:.0} |\n",
-            total_wer / n * 100.0,
+            "| **Mean** | | {mean_wer} | **{:.1} %** | {right} of {} right | {seconds_all:.0} |\n",
             total_der / n * 100.0,
             wavs.len()
         );

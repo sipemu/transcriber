@@ -1,11 +1,11 @@
 """Tries choosing the speaker count by a von Mises-Fisher mixture with BIC, with and without a
 calendar prior, on the sentences `export_embeddings` (src/eval.rs) writes to eval/data/emb.
-Run from eval/data: uv run --with numpy --with scipy python ../speaker_count_experiment.py
+Run: uv run --with numpy --with scipy python eval/speaker_count_experiment.py eval/data/emb
 
 December 2026: worse than the pipeline (0 of 6 counts right against 5 of 6); the benchmark's
 conversations are too clean to show where speaker assignment fails. Kept to rerun on harder data.
 """
-import json, glob, numpy as np
+import json, glob, sys, numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.optimize import linear_sum_assignment
 from scipy.special import ive
@@ -35,7 +35,7 @@ def accuracy(truth, z, w):
 
 print(f"{'conversation':12} {'true':>4} {'pipeline':>9} {'flat':>5} {'invited':>8}   accuracy: pipeline / flat / invited")
 res = {'pipeline': [], 'flat': [], 'invited': []}; right = {'pipeline': 0, 'flat': 0, 'invited': 0}
-for f in sorted(glob.glob('emb/*.json')):
+for f in sorted(glob.glob(sys.argv[1] + '/*.json')):
     rows = [r for r in json.load(open(f)) if r['embedding'] and r['truth'] and r['pipeline'] is not None]
     X = np.array([r['embedding'] for r in rows]); X /= np.linalg.norm(X, axis=1, keepdims=True)
     truth = [r['truth'] for r in rows]; w = np.array([r['end'] - r['start'] for r in rows])

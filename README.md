@@ -411,6 +411,15 @@ on them gives the speaker probabilities their sharpness: `same ~ 1 + sim + sim:l
 (fitted with credentia), which beat similarity alone clearly by leave-one-out cross-validation
 and halved the gap between stated and actual certainty.
 
+**Real meetings.** `eval/ami_meetings.py` writes the first 15 minutes of six AMI meetings (four
+people, one room microphone, CC BY 4.0) with who speaks when; `TRANSCRIBER_LANGUAGE=en`. There
+the speaker search is far from done: DER 48.4 %, the count right in 1 of 6, 79.4 % of the speech
+given to the right person (VoxPopuli: 98.5 %). Two attempts to do better, kept in `eval/`, did
+not hold up: choosing the count by a von Mises-Fisher mixture (78.2 %, 1 of 6, with or without a
+prior from the people invited), and smoothing the assignment over time with an HMM, whose
+estimated chance of the same speaker in the next sentence (0.82) gave 79.4 % again; 0.9 gave
+82.1 %, but that value was picked on these six meetings and the gain came mostly from one.
+
 ### How speakers are found
 
 1. Silero VAD cuts out the pauses; Whisper transcribes the speech into sentences with word
