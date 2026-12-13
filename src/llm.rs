@@ -385,6 +385,63 @@ minutes."
     )
 }
 
+/// How much transcript goes into one request: about 14 000 tokens for the local model, whose
+/// context of 32 768 also holds the instructions and up to 8 192 tokens of answer; Claude takes
+/// far more.
+const PART_CHARS_LOCAL: usize = 50_000;
+const PART_CHARS_CLAUDE: usize = 400_000;
+
+/// Instructions for joining the minutes of consecutive parts of one meeting.
+fn combine_prompt() -> String {
+    let intro = tr!(
+        "Statt eines Transkripts bekommst du die Protokolle aufeinanderfolgender Teile derselben Besprechung, getrennt durch „---“. Führe sie zu einem einzigen Protokoll zusammen: gleiche Themen, Beschlüsse und Aufgaben zusammenfassen, nichts doppelt nennen und nichts erfinden. Die Zusammenfassung beschreibt die ganze Besprechung. Übernimm die Zeitmarken in eckigen Klammern unverändert, etwa [12:34] oder [1:02:03], hinter jedem Punkt; schreibe sie nie anders.",
+        "Instead of a transcript you get the minutes of consecutive parts of the same meeting, separated by \"---\". Join them into one set of minutes: merge the same topics, decisions and tasks, name nothing twice and invent nothing. The summary describes the whole meeting. Copy the timestamps in square brackets unchanged, such as [12:34] or [1:02:03], after each point; never write them differently."
+    );
+    format!("{intro}\n\n{}", summary_prompt())
+}
+
+/// The transcript's lines in parts of about equal length, each under `limit` characters, cut
+/// between lines: a short last part gave the model too little to write minutes of.
+fn parts(text: &str, limit: usize) -> Vec<String> {
+    let count = text.len().div_ceil(limit).max(1);
+    let target = text.len().div_ceil(count).min(limit);
+    let mut parts: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match parts.last_mut() {
+            Some(part) if part.len() < target && part.len() + line.len() < limit => {
+                part.push('\n');
+                part.push_str(line);
+            }
+            _ => parts.push(line.to_string()),
+        }
+    }
+    parts
+}
+
+/// The minutes of a transcript. A transcript too long for one request is done in parts, whose
+/// minutes are then joined into one.
+pub fn minutes(backend: &Backend, text: &str, mut status: impl FnMut(String)) -> Result<String> {
+    let limit = match backend.provider {
+        Provider::Local => PART_CHARS_LOCAL,
+        Provider::Claude => PART_CHARS_CLAUDE,
+    };
+    if text.len() <= limit {
+        return backend.ask(summary_prompt(), text, status);
+    }
+    let parts = parts(text, limit);
+    let mut notes = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let progress = tr!("Protokoll Teil {} von {}…", "Minutes, part {} of {}…", i + 1, parts.len());
+        notes.push(backend.ask(summary_prompt(), part, |s| {
+            status(if s.ends_with("schreibt…") || s.ends_with("writing…") { progress.clone() } else { s })
+        })?);
+    }
+    let joining = tr!("Teile werden zusammengeführt…", "Joining the parts…").to_string();
+    backend.ask(&combine_prompt(), &notes.join("\n\n---\n\n"), |s| {
+        status(if s.ends_with("schreibt…") || s.ends_with("writing…") { joining.clone() } else { s })
+    })
+}
+
 /// Instructions for translating numbered lines into `language`, named in English ("English",
 /// "German", "French", "Spanish", "Italian", "Polish").
 pub fn translation_prompt(language: &str) -> String {
@@ -425,6 +482,31 @@ pub fn parse_numbered(answer: &str) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes the minutes of the transcript in `TRANSCRIBER_TEXT` with the local model, in parts
+    /// if it is long; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn minutes_of_a_long_meeting() {
+        let text = std::fs::read_to_string(std::env::var("TRANSCRIBER_TEXT").unwrap()).unwrap();
+        let backend = Backend { provider: Provider::Local, api_key: String::new() };
+        let started = std::time::Instant::now();
+        let minutes = minutes(&backend, &text, |s| println!("{:6.1}s {s}", started.elapsed().as_secs_f32())).unwrap();
+        println!("{} parts, {:.0} s\n\n{minutes}", parts(&text, PART_CHARS_LOCAL).len(), started.elapsed().as_secs_f32());
+        assert!(minutes.contains("##"));
+    }
+
+    #[test]
+    fn cuts_long_transcripts_between_lines() {
+        let text = (0..10).map(|i| format!("[00:{i:02}] Anna: {}", "x".repeat(20))).collect::<Vec<_>>().join("\n");
+        let p = parts(&text, 100);
+        assert!(p.len() > 1 && p.iter().all(|part| part.len() < 100));
+        assert_eq!(p.join("\n"), text);
+        // Parts of about equal length rather than a full one and a small rest.
+        let lines = vec!["y".repeat(9); 14].join("\n");
+        let lengths: Vec<usize> = parts(&lines, 100).iter().map(String::len).collect();
+        assert!(lengths.iter().max().unwrap() - lengths.iter().min().unwrap() <= 20, "{lengths:?}");
+    }
 
     #[test]
     fn reads_numbered_lines() {

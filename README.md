@@ -210,7 +210,9 @@ similarity than usual, since that person is likely in the meeting.
 
 **AI → Summarize** writes minutes from the transcript: a summary, the topics with who held
 which view, decisions, who does what by when, and open questions. Every point carries a time
-like `[00:42]`; click it to jump there. **AI → Translate** translates the transcript.
+like `[00:42]`; click it to jump there. A meeting too long for the local model's context (more
+than about 1.5 hours) is done in equal parts whose minutes are then joined into one. The local
+model often leaves the times out; Claude keeps them. **AI → Translate** translates the transcript.
 
 The language model is chosen in the settings:
 

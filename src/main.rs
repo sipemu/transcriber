@@ -2539,7 +2539,7 @@ impl Transcriber {
         self.ai_status = Some(tr!("Zusammenfassung wird vorbereitet…", "Preparing the summary…").into());
         std::thread::spawn(move || {
             let status = |s: String| notify.send(Event::AiStatus(id.clone(), s));
-            let result = backend.ask(llm::summary_prompt(), &text, status);
+            let result = llm::minutes(&backend, &text, status);
             notify.send(Event::Summary(id, result));
         });
     }
